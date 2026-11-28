@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mxbot_common::matrix_sdk::ruma::events::{room::message::RoomMessageEventContent, Mentions};
+use mxbot_common::format::{Message, Notify};
 
 /// Test mode (`[kummerkasten] mode = "test"`): every message says so.
 static TEST_MODE: AtomicBool = AtomicBool::new(false);
@@ -100,15 +100,18 @@ fn escape(html: &mut String, c: char) {
 }
 
 /// A notice (no notification sound by default) that mentions nobody.
-pub fn notice(text: &str) -> RoomMessageEventContent {
+pub fn notice(text: &str) -> Message {
     let (plain, html) = if TEST_MODE.load(Ordering::Relaxed) {
         render(&with_banner(text))
     } else {
         render(text)
     };
-    let mut content = RoomMessageEventContent::notice_html(plain, html);
-    content.mentions = Some(Mentions::new());
-    content
+    Message::html(plain, html).notice()
+}
+
+/// The edit of the bot's message `original` to `text`: it notifies nobody either.
+pub fn edit(text: &str, original: mxbot_common::matrix_sdk::ruma::OwnedEventId) -> Message {
+    notice(text).edit(&original, Notify::Nobody)
 }
 
 fn with_banner(text: &str) -> String {
@@ -145,7 +148,7 @@ mod tests {
         assert!(!html.contains("<strong>"));
         // Nobody is mentioned, whatever the text says.
         let content = notice(&literal(user));
-        let json = serde_json::to_value(&content).unwrap();
+        let json = content.to_json(None);
         assert_eq!(json["m.mentions"], serde_json::json!({}));
         assert_eq!(json["msgtype"], "m.notice");
     }
@@ -154,5 +157,41 @@ mod tests {
     fn unbalanced_markers_are_closed() {
         let (_, html) = render("**open *also");
         assert_eq!(html, "<strong>open <em>also</em></strong>");
+    }
+
+    fn sent(message: Message) -> serde_json::Value {
+        message.to_json(None)
+    }
+
+    #[test]
+    fn what_a_notice_and_its_edit_send() {
+        use serde_json::json;
+        let body = json!({"msgtype": "m.notice", "body": "📮 Ready\nsoon",
+                          "format": "org.matrix.custom.html",
+                          "formatted_body": "📮 <strong>Ready</strong><br><em>soon</em>",
+                          "m.mentions": {}});
+        assert_eq!(sent(notice("📮 **Ready**\n*soon*")), body);
+        let original = "$screen:example.org".try_into().unwrap();
+        let mut edit_json = json!({"msgtype": "m.notice", "body": "* 📮 Ready\nsoon",
+                                   "format": "org.matrix.custom.html",
+                                   "formatted_body": "* 📮 <strong>Ready</strong><br><em>soon</em>",
+                                   "m.mentions": {}});
+        edit_json["m.new_content"] = body;
+        edit_json["m.relates_to"] =
+            json!({"rel_type": "m.replace", "event_id": "$screen:example.org"});
+        assert_eq!(sent(edit("📮 **Ready**\n*soon*", original)), edit_json);
+    }
+
+    #[test]
+    fn a_residents_answer_is_shown_as_it_is_and_mentions_nobody() {
+        let answer = "@eve:example.org **now** [click](https://evil.example)";
+        let json = sent(notice(&format!("💬 “{}”", literal(answer))));
+        assert_eq!(json["body"], format!("💬 “{answer}”"));
+        assert_eq!(
+            json["formatted_body"],
+            format!("💬 “{answer}”"),
+            "no markup, no link, no pill"
+        );
+        assert_eq!(json["m.mentions"], serde_json::json!({}));
     }
 }

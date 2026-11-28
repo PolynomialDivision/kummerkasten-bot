@@ -20,6 +20,7 @@ use mxbot_common::{
         ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId},
         RoomState,
     },
+    send::{self, SendKey},
     status,
     supervise::Alive,
 };
@@ -610,10 +611,12 @@ async fn redact_marked(kk: &Kk) {
                 room_of(kk, &room_id),
                 OwnedEventId::try_from(event_id.as_str()),
             ) {
-                (Some(room), Ok(id)) => room
-                    .redact(&id, Some("🧹 Kummerkasten: cleared"), None)
-                    .await
-                    .map(drop),
+                (Some(room), Ok(id)) => {
+                    let reason = Some("🧹 Kummerkasten: cleared");
+                    send::redact(&room, &id, reason, &SendKey::fresh())
+                        .await
+                        .map(drop)
+                }
                 // Not in that room any more, or not an event ID: nothing to do.
                 _ => Ok(()),
             };
@@ -665,7 +668,7 @@ async fn redact_marked(kk: &Kk) {
 }
 
 /// The homeserver says the event doesn't exist (redacting it is pointless).
-fn is_gone(error: &mxbot_common::matrix_sdk::HttpError) -> bool {
+fn is_gone(error: &mxbot_common::matrix_sdk::Error) -> bool {
     use mxbot_common::matrix_sdk::ruma::api::error::ErrorKind;
     matches!(error.client_api_error_kind(), Some(ErrorKind::NotFound))
 }

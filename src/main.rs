@@ -22,7 +22,7 @@ use mxbot_common::{
         Room, RoomState,
     },
     rooms::DynamicRooms,
-    send::send_with_retry,
+    send::{self, SendKey},
     settings::Settings,
     supervise::supervise_ticking,
     Bot,
@@ -238,9 +238,10 @@ async fn main() -> Result<()> {
                             if is_admin_command(&body) {
                                 // Not an admin (or not their verified chat).
                                 dm::track(&kk, &room, &ev.event_id, true).await;
-                                if let Ok(answer) = send_with_retry(
+                                if let Ok(answer) = send::post(
                                     &room,
-                                    markup::notice("🔒 `!kk` is for admins, in their verified direct chat with me."),
+                                    &markup::notice("🔒 `!kk` is for admins, in their verified direct chat with me."),
+                                    &SendKey::fresh(),
                                 )
                                 .await
                                 {
@@ -330,7 +331,7 @@ async fn main() -> Result<()> {
 /// Kummerkasten chat the command and the answer are messages after the
 /// screen (it isn't edited above them), cleared with the round.
 async fn answer_admin(kk: &dm::Kk, room: &Room, asked: &OwnedEventId, reply: &str) {
-    match send_with_retry(room, markup::notice(reply)).await {
+    match send::post(room, &markup::notice(reply), &SendKey::fresh()).await {
         Ok(answer) if kk.is_chat(room).await => {
             dm::track(kk, room, asked, false).await;
             dm::track(kk, room, &answer, false).await;
@@ -347,18 +348,17 @@ async fn send_survey_file(kk: &dm::Kk, room: &Room, key: &str) -> String {
         Ok(file) => file,
         Err(error) => return format!("😕 {error:#}"),
     };
-    let sent = room
-        .send_attachment(
-            name.as_str(),
-            &mime::TEXT_PLAIN_UTF_8,
-            toml.into_bytes(),
-            mxbot_common::matrix_sdk::attachment::AttachmentConfig::new(),
-        )
-        .await;
+    let file = mxbot_common::media::Attachment::new(
+        name.as_str(),
+        mime::TEXT_PLAIN_UTF_8,
+        toml.into_bytes(),
+    );
+    let file = mxbot_common::format::Message::file(std::sync::Arc::new(file));
+    let sent = send::post(room, &file, &SendKey::fresh()).await;
     match sent {
-        Ok(response) => {
+        Ok(event_id) => {
             if kk.is_chat(room).await {
-                dm::track(kk, room, &response.event_id, false).await;
+                dm::track(kk, room, &event_id, false).await;
             }
             format!(
                 "📎 Here is **{name}**.\n✏️ Change it and upload it again: it replaces the survey while it was never started."

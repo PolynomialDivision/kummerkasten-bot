@@ -16,13 +16,11 @@ use mxbot_common::{
         ruma::{
             api::error::ErrorKind,
             events::{
-                reaction::{OriginalSyncReactionEvent, ReactionEventContent, SyncReactionEvent},
-                relation::{Annotation, RelationType},
+                reaction::{OriginalSyncReactionEvent, SyncReactionEvent},
+                relation::RelationType,
                 room::{
                     member::{MembershipState, OriginalSyncRoomMemberEvent},
-                    message::{
-                        MessageType, OriginalSyncRoomMessageEvent, Relation, ReplacementMetadata,
-                    },
+                    message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
                 },
                 AnySyncMessageLikeEvent, AnySyncTimelineEvent,
             },
@@ -30,8 +28,9 @@ use mxbot_common::{
         },
         Client, Room, RoomState,
     },
+    reaction,
     rooms::DynamicRooms,
-    send::{send_with_retry, send_with_retry_txn},
+    send::{self, SendKey},
     settings::Settings,
 };
 use tokio::sync::{Mutex, Notify};
@@ -187,10 +186,7 @@ pub async fn deliver_txn(
             continue;
         }
         let content = markup::notice(&msg.text);
-        let sent = match txn.take() {
-            Some(txn) => send_with_retry_txn(room, content, txn).await,
-            None => send_with_retry(room, content).await,
-        };
+        let sent = send::post(room, &content, &key_of(txn.take())).await;
         let event_id = match sent {
             Ok(id) => id,
             Err(error) => {
@@ -282,10 +278,7 @@ async fn show_screen(
         }
     }
     let content = markup::notice(&msg.text);
-    let sent = match txn {
-        Some(txn) => send_with_retry_txn(room, content, txn).await,
-        None => send_with_retry(room, content).await,
-    };
+    let sent = send::post(room, &content, &key_of(txn)).await;
     let event_id = match sent {
         Ok(id) => id,
         Err(error) => {
@@ -339,9 +332,8 @@ async fn show_screen(
 /// Returns whether every button of the new view is in place.
 async fn edit_screen(kk: &Kk, room: &Room, event: &str, msg: &Msg) -> Result<bool> {
     let original = OwnedEventId::try_from(event).context("not an event ID")?;
-    let edit = markup::notice(&msg.text)
-        .make_replacement(ReplacementMetadata::new(original.clone(), None));
-    let edit_id = send_with_retry(room, edit).await?;
+    let edit = markup::edit(&msg.text, original.clone());
+    let edit_id = send::post(room, &edit, &SendKey::fresh()).await?;
     let room_id = room.room_id().to_string();
     let ledger = {
         let (r, e, x) = (room_id.clone(), event.to_owned(), edit_id.to_string());
@@ -382,7 +374,9 @@ async fn edit_screen(kk: &Kk, room: &Room, event: &str, msg: &Msg) -> Result<boo
         // Taken away now; when that fails, it is marked for the redaction
         // worker (retried with backoff) instead of being forgotten.
         let gone = match OwnedEventId::try_from(reaction.as_str()) {
-            Ok(id) => room.redact(&id, None, None).await.is_ok(),
+            Ok(id) => send::redact(room, &id, None, &SendKey::fresh())
+                .await
+                .is_ok(),
             Err(_) => false,
         };
         let (r, x) = (room_id.clone(), reaction.clone());
@@ -433,8 +427,7 @@ async fn add_buttons(
 ) -> Vec<(String, String)> {
     let mut added = Vec::new();
     for key in keys {
-        let reaction = ReactionEventContent::new(Annotation::new(event_id.clone(), key.clone()));
-        let id = match send_with_retry(room, reaction).await {
+        let id = match reaction::react(room, event_id, key, &SendKey::fresh()).await {
             Ok(id) => Some(id),
             // Already there (its redaction still waiting, or a crash kept
             // it out of the ledger): use that one.
@@ -471,6 +464,14 @@ async fn add_buttons(
         added.push((key.clone(), id.to_string()));
     }
     added
+}
+
+/// The key of a send: the outbox's transaction ID as it is, or a fresh one.
+fn key_of(txn: Option<&TransactionId>) -> SendKey {
+    match txn {
+        Some(txn) => SendKey::stored(txn.to_owned()),
+        None => SendKey::fresh(),
+    }
 }
 
 /// The homeserver refused a reaction because the same one is already there.
@@ -609,8 +610,7 @@ async fn record(kk: &Kk, room: &Room, event_id: &OwnedEventId, in_session: bool)
 /// the bot redacts nothing there.
 async fn seed(room: &Room, event_id: &OwnedEventId, keys: &[String]) {
     for key in keys {
-        let reaction = ReactionEventContent::new(Annotation::new(event_id.clone(), key.clone()));
-        if let Err(error) = send_with_retry(room, reaction).await {
+        if let Err(error) = reaction::react(room, event_id, key, &SendKey::fresh()).await {
             tracing::warn!(%error, "Could not add a button");
         }
     }
@@ -623,7 +623,7 @@ async fn consume(kk: &Kk, room: &Room, reaction: &OwnedEventId) {
         .await
         .is_ok_and(|levels| levels.user_can_redact_event_of_other(&kk.bot));
     if allowed {
-        if let Err(error) = room.redact(reaction, None, None).await {
+        if let Err(error) = send::redact(room, reaction, None, &SendKey::fresh()).await {
             tracing::debug!(%error, "Could not clear a tap");
         }
     }
@@ -1117,9 +1117,7 @@ pub async fn on_room_message(kk: &Kk, room: &Room, ev: &OriginalSyncRoomMessageE
     match open_chat(kk, &ev.sender).await {
         Ok(Opened::Locked | Opened::Nothing) => {}
         Ok(_) => {
-            let nod =
-                ReactionEventContent::new(Annotation::new(ev.event_id.clone(), "📬".to_owned()));
-            let _ = room.send(nod).await;
+            let _ = reaction::react(room, &ev.event_id, "📬", &SendKey::fresh()).await;
         }
         Err(error) => tracing::warn!(%error, "Could not open a Kummerkasten chat"),
     }
@@ -1225,9 +1223,13 @@ pub async fn post_with_keys_txn(
     keys: &[&str],
     txn: &TransactionId,
 ) -> Result<OwnedEventId> {
-    let event_id = send_with_retry_txn(room, markup::notice(text), txn)
-        .await
-        .context("Posting into a house room")?;
+    let event_id = send::post(
+        room,
+        &markup::notice(text),
+        &SendKey::stored(txn.to_owned()),
+    )
+    .await
+    .context("Posting into a house room")?;
     seed(
         room,
         &event_id,
@@ -1245,8 +1247,8 @@ pub async fn post_with_keys_txn(
 /// Change a message the bot posted in a house room, in place.
 pub async fn edit_notice(room: &Room, event_id: &str, text: &str) -> Result<()> {
     let original = OwnedEventId::try_from(event_id).context("not an event ID")?;
-    let edit = markup::notice(text).make_replacement(ReplacementMetadata::new(original, None));
-    send_with_retry(room, edit).await?;
+    let edit = markup::edit(text, original);
+    send::post(room, &edit, &SendKey::fresh()).await?;
     Ok(())
 }
 
@@ -1401,7 +1403,13 @@ pub async fn tell_txn(
     if kk.engine.is_survey() {
         return tell_survey(kk, room, who, run_id, which, txn).await;
     }
-    let event_id = match send_with_retry_txn(room, markup::notice(&text), txn).await {
+    let event_id = match send::post(
+        room,
+        &markup::notice(&text),
+        &SendKey::stored(txn.to_owned()),
+    )
+    .await
+    {
         Ok(id) => id,
         Err(error) => {
             tracing::warn!(%error, "Could not send a check-in message");
@@ -1525,7 +1533,7 @@ pub async fn survey_cleanup(kk: &Kk) {
         if let Ok(buttons) = server_buttons(kk, &room, &receipt).await {
             for (_, reaction) in buttons {
                 if let Ok(reaction) = OwnedEventId::try_from(reaction.as_str()) {
-                    let _ = room.redact(&reaction, None, None).await;
+                    let _ = send::redact(&room, &reaction, None, &SendKey::fresh()).await;
                 }
             }
         }
