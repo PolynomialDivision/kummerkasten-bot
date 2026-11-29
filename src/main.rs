@@ -44,6 +44,8 @@ mod dm;
 mod engine;
 mod flow;
 mod ideas;
+#[cfg(test)]
+mod inbound_tests;
 mod lifecycle;
 mod markup;
 mod measures;
@@ -199,6 +201,39 @@ async fn main() -> Result<()> {
         calendar: Arc::new(std::sync::Mutex::new(calendar_status)),
     };
 
+    install_handlers(&bot, &kk);
+
+    bot.initial_sync().await;
+    tracing::info!("Initial sync complete");
+    // Survey-only mode: menus and drafts of the full Kummerkasten go.
+    if survey {
+        dm::survey_cleanup(&kk).await;
+    }
+    // Screens a crash left behind, before anyone taps on them.
+    dm::resume_screens(&kk).await;
+    // A message a stop interrupted while it was being sent goes again with its transaction
+    // ID (one event).
+    outbox::outbox(&kk.engine.db).reconcile().await?;
+    // The calendar first, so the clock never announces a date it would
+    // change a moment later. Both run as long as the bot: one that ends ends
+    // the bot (Docker starts it again), one without a round in time makes
+    // the container unhealthy.
+    if let Some(mut reader) = reader {
+        calendar::sync(&kk, &mut reader).await;
+        supervise_ticking(
+            "plenum calendar",
+            3 * (reader.every() + calendar::SLOW_READ),
+            |alive| calendar::run(kk.clone(), reader, alive),
+        );
+    }
+    supervise_ticking("scheduler", scheduler::STALLED_AFTER, |alive| {
+        scheduler::run(kk.clone(), alive)
+    });
+    bot.run().await
+}
+
+/// The bot's Matrix handlers: messages, taps and memberships.
+fn install_handlers(bot: &Bot, kk: &dm::Kk) {
     bot.client.add_event_handler({
         let kk = kk.clone();
         let bot = bot.clone();
@@ -302,34 +337,6 @@ async fn main() -> Result<()> {
             }
         }
     });
-
-    bot.initial_sync().await;
-    tracing::info!("Initial sync complete");
-    // Survey-only mode: menus and drafts of the full Kummerkasten go.
-    if survey {
-        dm::survey_cleanup(&kk).await;
-    }
-    // Screens a crash left behind, before anyone taps on them.
-    dm::resume_screens(&kk).await;
-    // A message a stop interrupted while it was being sent goes again with its transaction
-    // ID (one event).
-    outbox::outbox(&kk.engine.db).reconcile().await?;
-    // The calendar first, so the clock never announces a date it would
-    // change a moment later. Both run as long as the bot: one that ends ends
-    // the bot (Docker starts it again), one without a round in time makes
-    // the container unhealthy.
-    if let Some(mut reader) = reader {
-        calendar::sync(&kk, &mut reader).await;
-        supervise_ticking(
-            "plenum calendar",
-            3 * (reader.every() + calendar::SLOW_READ),
-            |alive| calendar::run(kk.clone(), reader, alive),
-        );
-    }
-    supervise_ticking("scheduler", scheduler::STALLED_AFTER, |alive| {
-        scheduler::run(kk.clone(), alive)
-    });
-    bot.run().await
 }
 
 /// Answer an admin's command (or upload) where it came from. In their

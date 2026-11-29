@@ -1,0 +1,589 @@
+//! What reaches the Kummerkasten from Matrix and what the bot does, against the mock
+//! homeserver: the house room, a resident's encrypted chat, an admin's direct chat.
+//!
+//! The bot's sends into an encrypted chat are encrypted, so there they are counted, not read.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use chrono::Utc;
+use mxbot_common::{
+    matrix_sdk::ruma::{
+        event_id, events::room::message::RoomMessageEventContentWithoutRelation,
+        events::AnySyncTimelineEvent, serde::Raw, EventId, OwnedEventId, RoomId, UserId,
+    },
+    rooms::DynamicRooms,
+    settings::Settings,
+    testing::{
+        events, sdk_test::event_factory::EventFactory, security, sync_timeline, wiremock,
+        Homeserver, Sent, BOT_USER,
+    },
+    Bot,
+};
+use serde_json::json;
+
+use crate::{
+    config::Tunables,
+    db,
+    dm::{self, Kk},
+    engine::Engine,
+    plenums,
+    secrets::Secrets,
+    store,
+};
+
+const HOUSE: &str = "!house:example.org";
+const OTHER: &str = "!other:example.org";
+const CHAT: &str = "!alice-chat:example.org";
+const FAR_CHAT: &str = "!far-chat:example.org";
+const ADMIN_DM: &str = "!admin-dm:example.org";
+const ADMIN: &str = "@admin:example.org";
+const ALICE: &str = "@alice:example.org";
+const BOB: &str = "@bob:example.org";
+/// A resident from another homeserver.
+const FAR: &str = "@far:elsewhere.example";
+
+struct Bench {
+    server: Homeserver,
+    bot: Bot,
+    kk: Kk,
+    /// How many of the server's sends the test has looked at.
+    looked: Mutex<usize>,
+    _dir: tempfile::TempDir,
+}
+
+fn room(id: &str) -> &RoomId {
+    <&RoomId>::try_from(id).unwrap()
+}
+
+fn user(id: &str) -> &UserId {
+    <&UserId>::try_from(id).unwrap()
+}
+
+fn id(text: &str) -> &EventId {
+    <&EventId>::try_from(text).unwrap()
+}
+
+fn from(room_id: &str, sender: &str) -> EventFactory {
+    events(room(room_id), user(sender))
+}
+
+/// `room` is the bot's and encrypted, as its store knows from the sync.
+async fn encrypted_room(server: &Homeserver, bot: &Bot, room_id: &str) {
+    sync_timeline(
+        server.server(),
+        &bot.client,
+        room(room_id),
+        vec![from(room_id, BOT_USER)
+            .room_encryption()
+            .event_id(OwnedEventId::try_from(format!("$encryption-{room_id}")).unwrap())
+            .into_raw_sync()],
+    )
+    .await;
+}
+
+/// The server's `/state` of `chat`: exactly the bot and `resident`, joined, encrypted.
+async fn private_chat(server: &Homeserver, chat: &str, resident: &str) {
+    let member = |who: &str| {
+        json!({"type": "m.room.member", "state_key": who, "sender": who,
+               "content": {"membership": "join"}, "event_id": format!("$m-{who}"),
+               "origin_server_ts": 0})
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/_matrix/client/v3/rooms/{chat}/state"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+            member(BOT_USER),
+            member(resident),
+            {"type": "m.room.encryption", "state_key": "", "sender": BOT_USER,
+             "content": {"algorithm": "m.megolm.v1.aes-sha2"}, "event_id": "$enc",
+             "origin_server_ts": 0},
+        ])))
+        .mount(server.server().server())
+        .await;
+}
+
+/// The server says `who` is joined to the house room.
+async fn in_the_house(server: &Homeserver, who: &str) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/_matrix/client/v3/rooms/{HOUSE}/state/m.room.member/{who}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"membership": "join"})),
+        )
+        .mount(server.server().server())
+        .await;
+}
+
+/// The bot in the house room (authorized), another room, Alice's chat (open, joined), the
+/// chat of a resident from another server (invited, not joined yet) and an admin's direct
+/// chat, receiving as `main` does. Alice and the far resident are in the house; Bob is not.
+async fn kummerkasten_bot() -> Bench {
+    let server = Homeserver::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bot = server
+        .start_bot(
+            dir.path(),
+            &security(
+                "admin_users = [\"@admin:example.org\"]\nallowed_rooms = \"all\"\n[admin_dm]\nrequire_encryption = false",
+            ),
+        )
+        .await
+        .unwrap();
+    server.join(&bot, room(HOUSE)).await;
+    server.join(&bot, room(OTHER)).await;
+    server.join(&bot, room(CHAT)).await;
+    server.join(&bot, room(FAR_CHAT)).await;
+    encrypted_room(&server, &bot, CHAT).await;
+    encrypted_room(&server, &bot, FAR_CHAT).await;
+    server.admin_dm(&bot, room(ADMIN_DM), user(ADMIN)).await;
+    server.accept_sends().await;
+    private_chat(&server, CHAT, ALICE).await;
+    private_chat(&server, FAR_CHAT, FAR).await;
+    in_the_house(&server, ALICE).await;
+    in_the_house(&server, FAR).await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/state/m\.room\.member/"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(404)
+                .set_body_json(json!({"errcode": "M_NOT_FOUND", "error": "no member"})),
+        )
+        .with_priority(6)
+        .mount(server.server().server())
+        .await;
+
+    let db = db::open(&dir.path().join("kummerkasten.sqlite"))
+        .await
+        .unwrap();
+    db.run(|c| {
+        let now = Utc::now();
+        plenums::tests::read(c, &plenums::tests::house_calendar(now), now);
+        plenums::ensure_round(c, now)?;
+        store::add_room(c, HOUSE, "House", ADMIN)?;
+        store::add_entry(c, HOUSE, "$entry")?;
+        store::set_dm(c, ALICE, CHAT)?;
+        store::set_joined(c, ALICE)?;
+        store::set_dm(c, FAR, FAR_CHAT)?;
+        // an event the bot handled before (its register)
+        store::first_time(c, "$handled-before")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let settings = Settings::load(dir.path().join("settings.json"), Tunables::default())
+        .await
+        .unwrap();
+    let kk = Kk {
+        client: bot.client.clone(),
+        bot: bot.user_id.clone(),
+        engine: Engine::new(db, Secrets::from_master(&[7; 32]), plenums::tests::zone()),
+        settings,
+        rooms: DynamicRooms::new([room(HOUSE).to_owned()]),
+        ops: Arc::default(),
+        wake: Arc::default(),
+        pending_starts: Arc::default(),
+        test_users: None,
+        managed_rooms: None,
+        calendar: Arc::default(),
+    };
+    crate::install_handlers(&bot, &kk);
+    let bench = Bench {
+        server,
+        bot,
+        kk,
+        looked: Mutex::new(0),
+        _dir: dir,
+    };
+    // Alice's chat shows its menu (the screen her taps count on)
+    assert_eq!(
+        dm::open_chat(&bench.kk, user(ALICE)).await.unwrap(),
+        dm::Opened::Existing
+    );
+    // its echo through the sync: the screen is in sight
+    let (screen, _) = bench.screen().await;
+    bench
+        .deliver(
+            CHAT,
+            vec![from(CHAT, BOT_USER)
+                .text_msg("menu")
+                .event_id(OwnedEventId::try_from(screen).unwrap())
+                .into_raw_sync()],
+        )
+        .await;
+    bench.sends().await;
+    bench
+}
+
+impl Bench {
+    /// `events` in `room`, one sync, handled.
+    async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
+        sync_timeline(
+            self.server.server(),
+            &self.bot.client,
+            room(room_id),
+            events,
+        )
+        .await;
+        self.server.settle().await;
+    }
+
+    /// What the bot sent since the last look, one line each: `<room> <what>`.
+    async fn sends(&self) -> Vec<String> {
+        let all = self.server.sent().await;
+        let mut looked = self.looked.lock().unwrap();
+        let new = all[*looked..].iter().map(describe).collect();
+        *looked = all.len();
+        new
+    }
+
+    /// Where Alice is in the Kummerkasten (her session's flow).
+    async fn flow(&self) -> String {
+        self.kk
+            .engine
+            .db
+            .run(|c| {
+                Ok(
+                    c.query_row("SELECT flow FROM sessions WHERE mxid = ?1", [ALICE], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Alice's live screen and its buttons.
+    async fn screen(&self) -> (String, Vec<String>) {
+        let (_, screen) = self.kk.engine.screen_event(ALICE).await.unwrap().unwrap();
+        let event = screen.clone();
+        let buttons = self
+            .kk
+            .engine
+            .db
+            .run(move |c| store::screen_buttons(c, CHAT, &event))
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        (screen, buttons.into_iter().map(|(key, _)| key).collect())
+    }
+}
+
+fn label(room_id: &RoomId) -> &'static str {
+    match room_id.as_str() {
+        HOUSE => "house",
+        OTHER => "other",
+        CHAT => "chat",
+        FAR_CHAT => "far-chat",
+        ADMIN_DM => "admin-dm",
+        _ => "elsewhere",
+    }
+}
+
+fn describe(sent: &Sent) -> String {
+    let room = label(&sent.room);
+    match sent.event_type.as_str() {
+        "m.reaction" => format!(
+            "{room} react {} on {}",
+            sent.key().unwrap_or_default(),
+            sent.relates_to().unwrap_or_default()
+        ),
+        "m.room.redaction" => format!("{room} redact {}", sent.redacts().unwrap_or_default()),
+        "m.room.message" => format!("{room} say {}", sent.first_line()),
+        other => format!("{room} {other}"),
+    }
+}
+
+/// How many lines say `what`.
+fn count(lines: &[String], what: &str) -> usize {
+    lines.iter().filter(|line| line.starts_with(what)).count()
+}
+
+#[tokio::test]
+async fn what_the_kummerkasten_takes_from_the_house_room_and_what_not() {
+    let bench = kummerkasten_bot().await;
+    let alice = from(HOUSE, ALICE);
+
+    // `!kummerkasten` in the house room: her chat comes up with a menu, a 📬 says so
+    bench
+        .deliver(
+            HOUSE,
+            vec![alice
+                .text_msg("!kummerkasten")
+                .event_id(event_id!("$open"))
+                .into_raw_sync()],
+        )
+        .await;
+    let sent = bench.sends().await;
+    assert!(
+        sent.contains(&"house react 📬 on $open".to_owned()),
+        "{sent:?}"
+    );
+    assert!(count(&sent, "chat m.room.encrypted") > 0, "{sent:?}");
+
+    // 📮 on the entry message: the same
+    bench
+        .deliver(
+            HOUSE,
+            vec![alice
+                .reaction(id("$entry"), "📮")
+                .event_id(event_id!("$post"))
+                .into_raw_sync()],
+        )
+        .await;
+    let sent = bench.sends().await;
+    assert!(count(&sent, "chat m.room.encrypted") > 0, "{sent:?}");
+    assert_eq!(count(&sent, "house"), 0, "{sent:?}");
+
+    // a two days old `!kummerkasten` is answered as well
+    let two_days_ago =
+        u64::from(mxbot_common::matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0)
+            - 2 * 24 * 3600 * 1000;
+    bench
+        .deliver(
+            HOUSE,
+            vec![from(HOUSE, ALICE)
+                .server_ts(two_days_ago)
+                .text_msg("!kummerkasten")
+                .event_id(event_id!("$old"))
+                .into_raw_sync()],
+        )
+        .await;
+    assert!(bench
+        .sends()
+        .await
+        .contains(&"house react 📬 on $old".to_owned()));
+
+    // nothing for: the bot's own message, another room, an edit, a notice, other text, a
+    // 📮 elsewhere or on another message, a redaction, an event of the bot's register
+    let own = bench.bot.user_id.to_string();
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                from(HOUSE, &own)
+                    .text_msg("!kummerkasten")
+                    .event_id(event_id!("$own"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("* !kummerkasten")
+                    .edit(
+                        event_id!("$open"),
+                        RoomMessageEventContentWithoutRelation::text_plain("!kummerkasten"),
+                    )
+                    .event_id(event_id!("$edit"))
+                    .into_raw_sync(),
+                alice
+                    .notice("!kummerkasten")
+                    .event_id(event_id!("$notice"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!kummerkasten please")
+                    .event_id(event_id!("$chatter"))
+                    .into_raw_sync(),
+                alice
+                    .reaction(id("$open"), "📮")
+                    .event_id(event_id!("$not-the-entry"))
+                    .into_raw_sync(),
+                alice
+                    .redaction(id("$open"))
+                    .event_id(event_id!("$redaction"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!kummerkasten")
+                    .event_id(event_id!("$handled-before"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    bench
+        .deliver(
+            OTHER,
+            vec![
+                from(OTHER, ALICE)
+                    .text_msg("!kummerkasten")
+                    .event_id(event_id!("$other"))
+                    .into_raw_sync(),
+                from(OTHER, ALICE)
+                    .reaction(id("$entry"), "📮")
+                    .event_id(event_id!("$other-post"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn what_the_kummerkasten_takes_from_a_residents_chat_and_what_not() {
+    let bench = kummerkasten_bot().await;
+    let alice = from(CHAT, ALICE);
+    let (screen, buttons) = bench.screen().await;
+    let key = buttons.first().expect("the menu has buttons").clone();
+    let before = bench.flow().await;
+
+    // a tap on her live screen, in the clear (as clients send them): the screen changes
+    let tap = alice
+        .reaction(id(&screen), &key)
+        .event_id(event_id!("$tap"))
+        .into_raw_sync();
+    bench.deliver(CHAT, vec![tap.clone()]).await;
+    let sent = bench.sends().await;
+    assert!(count(&sent, "chat m.room.encrypted") > 0, "{sent:?}");
+    let flow = bench.flow().await;
+    assert_ne!(flow, before, "the tap moved her on");
+    let now = bench.screen().await;
+    let after = now.0.clone();
+
+    // nothing for: the same tap again, a tap of someone else, a tap on another message, a
+    // message sent in the clear into the encrypted chat, an edit, a redaction, the bot's own
+    // message
+    let own = bench.bot.user_id.to_string();
+    bench
+        .deliver(
+            CHAT,
+            vec![
+                tap,
+                from(CHAT, BOB)
+                    .reaction(id(&after), &key)
+                    .event_id(event_id!("$bob-tap"))
+                    .into_raw_sync(),
+                alice
+                    .reaction(id("$somewhere"), &key)
+                    .event_id(event_id!("$stray-tap"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!menu")
+                    .event_id(event_id!("$clear"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("* !menu")
+                    .edit(
+                        event_id!("$clear"),
+                        RoomMessageEventContentWithoutRelation::text_plain("!menu"),
+                    )
+                    .event_id(event_id!("$edit"))
+                    .into_raw_sync(),
+                alice
+                    .redaction(id(&after))
+                    .event_id(event_id!("$redaction"))
+                    .into_raw_sync(),
+                from(CHAT, &own)
+                    .text_msg("hello")
+                    .event_id(event_id!("$own"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+    assert_eq!(bench.screen().await, now, "the screen stays");
+    assert_eq!(bench.flow().await, flow, "and where she is");
+}
+
+#[tokio::test]
+async fn admin_commands_come_from_the_admins_direct_chat_only() {
+    let bench = kummerkasten_bot().await;
+    bench
+        .deliver(
+            ADMIN_DM,
+            vec![from(ADMIN_DM, ADMIN)
+                .text_msg("!kk round")
+                .event_id(event_id!("$round"))
+                .into_raw_sync()],
+        )
+        .await;
+    let sent = bench.sends().await;
+    assert_eq!(count(&sent, "admin-dm say "), 1, "{sent:?}");
+    // the console's own commands
+    bench
+        .deliver(
+            ADMIN_DM,
+            vec![from(ADMIN_DM, ADMIN)
+                .text_msg("!admin status")
+                .event_id(event_id!("$status"))
+                .into_raw_sync()],
+        )
+        .await;
+    assert_eq!(count(&bench.sends().await, "admin-dm say "), 1);
+
+    // nothing for: someone else in the admin's chat, the admin in the house room,
+    // `!kummerkasten` in the admin's chat (it is no authorized room)
+    bench
+        .deliver(
+            ADMIN_DM,
+            vec![
+                from(ADMIN_DM, BOB)
+                    .text_msg("!kk round")
+                    .event_id(event_id!("$bob-round"))
+                    .into_raw_sync(),
+                from(ADMIN_DM, ADMIN)
+                    .text_msg("!kummerkasten")
+                    .event_id(event_id!("$admin-open"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    bench
+        .deliver(
+            HOUSE,
+            vec![from(HOUSE, ADMIN)
+                .text_msg("!kk round")
+                .event_id(event_id!("$house-round"))
+                .into_raw_sync()],
+        )
+        .await;
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_resident_from_another_server_is_greeted_twenty_seconds_after_joining() {
+    let bench = kummerkasten_bot().await;
+    let join = from(FAR_CHAT, FAR)
+        .member(user(FAR))
+        .event_id(event_id!("$far-join"))
+        .into_raw_sync();
+    bench
+        .server
+        .server()
+        .mock_room_event()
+        .match_event_id()
+        .ok(
+            mxbot_common::matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(
+                join.clone(),
+            ),
+        )
+        .mount()
+        .await;
+    bench.deliver(FAR_CHAT, vec![join]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pass(19).await;
+    assert_eq!(bench.sends().await, Vec::<String>::new(), "not yet");
+    pass(3).await;
+    // a chat with someone from elsewhere: the bot asks for their keys first
+    let mut sent = Vec::new();
+    for _ in 0..300 {
+        sent.extend(bench.sends().await);
+        if count(&sent, "far-chat m.room.encrypted") >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        count(&sent, "far-chat m.room.encrypted") >= 2,
+        "the introduction and the menu: {sent:?}"
+    );
+}
+
+/// Let `secs` seconds pass on tokio's clock at once (paused meanwhile), and the tasks they
+/// wake run.
+async fn pass(secs: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(secs)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+}
