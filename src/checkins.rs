@@ -1224,7 +1224,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_room_with_an_open_check_in_for_its_members_stays() {
-        // the real clock: open_runs_for_room compares closes_at with it
+        // the real clock: open_runs_for_room compares closes_at with it. A closing date of
+        // its own: by default it would close when the next plenum starts, and within the hour
+        // before one (a plenum Sunday before 19:00) it could not start at all
         let now = Utc::now();
         let mut conn = with_house_calendar(now);
         crate::store::add_room(&conn, "!kitchen:x", "Kitchen", "@admin:x").unwrap();
@@ -1236,6 +1238,7 @@ pub(crate) mod tests {
                     room_id: "!kitchen:x".into(),
                     label: "Kitchen".into(),
                 },
+                deadline: Deadline::Fixed(now + Duration::days(7)),
                 ..Default::default()
             },
         );
