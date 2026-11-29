@@ -1,25 +1,15 @@
 //! 📮 kummerkasten-bot: feedback, check-ins and ideas for the house, in
 //! private Matrix chats. See README.md.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mxbot_common::{
-    admin::Dispatch,
+    dispatch::{Event, InboundBuilder, Kind, Origin, Outcome, OwnEvent, Rooms, Said},
     matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::{
-            events::{
-                reaction::OriginalSyncReactionEvent,
-                room::{
-                    member::OriginalSyncRoomMemberEvent,
-                    message::{MessageType, OriginalSyncRoomMessageEvent},
-                },
-            },
-            OwnedEventId, OwnedRoomId,
-        },
-        Room, RoomState,
+        ruma::{events::room::message::MessageType, OwnedEventId, OwnedRoomId},
+        Room,
     },
     rooms::DynamicRooms,
     send::{self, SendKey},
@@ -27,7 +17,7 @@ use mxbot_common::{
     supervise::supervise_ticking,
     Bot,
 };
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Notify, RwLock};
 
 mod access;
 mod admin;
@@ -74,11 +64,13 @@ enum Route {
     Normal,
 }
 
-fn route(dispatch: Dispatch, body: &str) -> Option<Route> {
-    match dispatch {
-        Dispatch::Handled => None,
-        Dispatch::AdminDm if is_admin_command(body) => Some(Route::Admin),
-        Dispatch::AdminDm | Dispatch::Continue => Some(Route::Normal),
+/// `console`: an admin sent it in their verified direct chat ([`Event::console`]; the console's
+/// own commands it answered itself).
+fn route(console: bool, body: &str) -> Route {
+    if console && is_admin_command(body) {
+        Route::Admin
+    } else {
+        Route::Normal
     }
 }
 
@@ -87,8 +79,14 @@ fn is_admin_command(body: &str) -> bool {
     first.eq_ignore_ascii_case("!kk")
 }
 
+/// How long the inbound pipeline's ledger keeps a handled event: as long as the bot's own
+/// register (`processed_events`) did, and like it with nothing but the event's ID and when it
+/// was seen (no room: a chat is a person).
+const KEEP_HANDLED: Duration = Duration::from_secs(30 * 24 * 3600);
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     let config: config::Config =
         mxbot_common::config::load_toml(&mxbot_common::config::config_path_from_args())?;
     mxbot_common::logging::init("kummerkasten_bot");
@@ -193,7 +191,7 @@ async fn main() -> Result<()> {
             .survey_only(survey),
         settings,
         rooms,
-        ops: Arc::new(Mutex::new(())),
+        ops: Arc::new(RwLock::new(())),
         wake: Arc::new(Notify::new()),
         pending_starts: Arc::default(),
         test_users: test.then(|| Arc::new(config.security.admin_users.clone())),
@@ -201,7 +199,7 @@ async fn main() -> Result<()> {
         calendar: Arc::new(std::sync::Mutex::new(calendar_status)),
     };
 
-    install_handlers(&bot, &kk);
+    inbound(&bot, &kk).await?.start().await?;
 
     bot.initial_sync().await;
     tracing::info!("Initial sync complete");
@@ -232,111 +230,138 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// The bot's Matrix handlers: messages, taps and memberships.
-fn install_handlers(bot: &Bot, kk: &dm::Kk) {
-    bot.client.add_event_handler({
-        let kk = kk.clone();
-        let bot = bot.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
+/// What the bot receives, through the inbound pipeline: messages, taps and memberships in
+/// residents' chats and authorized rooms (taps anywhere: an entry message decides), the
+/// echoes of its own screens, admin commands from an admin's verified chat. Each room's
+/// events in order, rooms side by side. The register of events handled before the pipeline
+/// is taken over with its times.
+async fn inbound(bot: &Bot, kk: &dm::Kk) -> Result<InboundBuilder> {
+    let handled = kk.engine.db.run(|c| store::processed(c)).await?;
+    let handled = handled.into_iter().filter_map(|(id, seen)| {
+        Some((
+            OwnedEventId::try_from(id).ok()?,
+            std::time::SystemTime::from(seen),
+        ))
+    });
+    Ok(bot
+        .inbound()
+        .require_encryption()
+        .keep_handled(KEEP_HANDLED)
+        .keep_ids_only()
+        .handled_before_at(handled)
+        .rooms(Rooms::check_kind({
             let kk = kk.clone();
-            let bot = bot.clone();
-            async move {
-                if room.state() != RoomState::Joined {
-                    return;
-                }
-                if ev.sender == kk.bot {
-                    dm::on_own_message(&kk, &room, &ev).await;
-                    return;
-                }
-                // A survey file an admin uploads in their chat with the bot.
-                if let MessageType::File(file) = &ev.content.msgtype {
-                    if bot.admin.is_console(&room, &ev.sender, encryption.as_ref()).await {
-                        let reply = admin_checkins::upload(&kk, &ev.sender, file).await;
-                        answer_admin(&kk, &room, &ev.event_id, &reply).await;
-                        return;
-                    }
-                }
-                let dispatch = bot.admin.handle(&room, &ev, encryption.as_ref()).await;
-                let body = match &ev.content.msgtype {
-                    MessageType::Text(text) => text.body.trim().to_owned(),
-                    _ => String::new(),
-                };
-                match route(dispatch, &body) {
-                    None => {}
-                    Some(Route::Admin) => {
-                        let reply = match admin_checkins::export_request(&body) {
-                            Some(key) => send_survey_file(&kk, &room, &key).await,
-                            None => admin::run(&kk, &ev.sender, &body).await,
-                        };
-                        answer_admin(&kk, &room, &ev.event_id, &reply).await;
-                    }
-                    Some(Route::Normal) => {
-                        if kk.is_chat(&room).await {
-                            if is_admin_command(&body) {
-                                // Not an admin (or not their verified chat).
-                                dm::track(&kk, &room, &ev.event_id, true).await;
-                                if let Ok(answer) = send::post(
-                                    &room,
-                                    &markup::notice("🔒 `!kk` is for admins, in their verified direct chat with me."),
-                                    &SendKey::fresh(),
-                                )
-                                .await
-                                {
-                                    dm::track(&kk, &room, &answer, true).await;
-                                }
-                                return;
-                            }
-                            dm::on_message(&kk, &room, &ev, encryption.as_ref()).await;
-                        } else {
-                            dm::on_room_message(&kk, &room, &ev).await;
-                        }
-                    }
+            move |event: Event, kind: Kind| {
+                let kk = kk.clone();
+                async move { kind == Kind::Reaction || kk.takes(&event.room).await }
+            }
+        }))
+        .on_own({
+            let kk = kk.clone();
+            move |event: Event, own: OwnEvent| {
+                let kk = kk.clone();
+                async move {
+                    let screen = match own {
+                        OwnEvent::Said(_) => event.event_id.clone(),
+                        OwnEvent::Edit(edit) => edit.target,
+                        _ => return,
+                    };
+                    dm::on_own_message(&kk, &event.room, &screen).await;
                 }
             }
-        }
-    });
-
-    bot.client.add_event_handler({
-        let kk = kk.clone();
-        move |ev: OriginalSyncReactionEvent, room: Room| {
+        })
+        .on_message({
             let kk = kk.clone();
-            async move {
-                if ev.sender == kk.bot || room.state() != RoomState::Joined {
-                    return;
-                }
-                if kk.is_chat(&room).await {
-                    dm::on_reaction(&kk, &room, &ev).await;
-                } else {
-                    dm::on_entry_reaction(&kk, &room, &ev).await;
-                }
+            move |event: Event, said: Said| {
+                let kk = kk.clone();
+                async move { on_message(&kk, &event, &said).await }
             }
-        }
-    });
-
-    bot.client.add_event_handler({
-        let kk = kk.clone();
-        move |ev: OriginalSyncRoomMemberEvent, room: Room| {
+        })
+        .on_reaction({
             let kk = kk.clone();
-            async move {
-                if ev.state_key == kk.bot {
-                    return;
-                }
-                if kk.is_chat(&room).await {
-                    if dm::waits_after_join(&kk.bot, &ev) {
-                        // Not in the sync loop: the other events go on meanwhile.
-                        tokio::spawn(async move {
-                            tokio::time::sleep(dm::FEDERATED_JOIN_GRACE).await;
-                            dm::on_member(&kk, &room, &ev).await;
-                        });
+            move |event: Event, reaction: mxbot_common::dispatch::Reaction| {
+                let kk = kk.clone();
+                async move {
+                    let (room, sender, tap) = (&event.room, &event.sender, &event.event_id);
+                    if kk.is_chat(room).await {
+                        dm::on_reaction(&kk, room, sender, tap, &reaction).await;
                     } else {
-                        dm::on_member(&kk, &room, &ev).await;
+                        dm::on_entry_reaction(&kk, room, sender, tap, &reaction).await;
                     }
-                } else {
-                    dm::on_authorized_join(&kk, &room, &ev).await;
                 }
             }
+        })
+        .on_member({
+            let kk = kk.clone();
+            move |event: Event, member: mxbot_common::dispatch::Member| {
+                let kk = kk.clone();
+                async move {
+                    if !kk.is_chat(&event.room).await {
+                        dm::on_authorized_join(&kk, &member).await;
+                    } else if event.origin != Origin::Retry
+                        && dm::waits_after_join(&kk.bot, &member)
+                    {
+                        // Again after the grace, from the ledger (a restart meanwhile too);
+                        // the chat's other events go on meanwhile.
+                        return Outcome::RetryIn(dm::FEDERATED_JOIN_GRACE);
+                    } else {
+                        dm::on_member(&kk, &event.room, &member).await;
+                    }
+                    Outcome::Done
+                }
+            }
+        }))
+}
+
+/// A message: an admin's command or upload from their verified chat, a resident's message in
+/// their chat, `!kummerkasten` in an authorized room.
+async fn on_message(kk: &dm::Kk, event: &Event, said: &Said) {
+    let room = &event.room;
+    // A survey file an admin uploads in their chat with the bot.
+    if let (true, MessageType::File(file)) = (event.console, said.msgtype()) {
+        let reply = admin_checkins::upload(kk, &event.sender, file).await;
+        answer_admin(kk, room, &event.event_id, &reply).await;
+        return;
+    }
+    let body = match said.msgtype() {
+        MessageType::Text(text) => text.body.trim().to_owned(),
+        _ => String::new(),
+    };
+    match route(event.console, &body) {
+        Route::Admin => {
+            let reply = match admin_checkins::export_request(&body) {
+                Some(key) => send_survey_file(kk, room, &key).await,
+                None => admin::run(kk, &event.sender, &body).await,
+            };
+            answer_admin(kk, room, &event.event_id, &reply).await;
         }
-    });
+        // What the console let through from an admin's chat that is no admin command counts
+        // only where anyone's would.
+        Route::Normal if event.console && !kk.takes(room).await => {}
+        Route::Normal => {
+            if kk.is_chat(room).await {
+                if is_admin_command(&body) {
+                    // Not an admin (or not their verified chat).
+                    dm::track(kk, room, &event.event_id, true).await;
+                    if let Ok(answer) = send::post(
+                        room,
+                        &markup::notice(
+                            "🔒 `!kk` is for admins, in their verified direct chat with me.",
+                        ),
+                        &SendKey::fresh(),
+                    )
+                    .await
+                    {
+                        dm::track(kk, room, &answer, true).await;
+                    }
+                    return;
+                }
+                dm::on_message(kk, room, &event.sender, &event.event_id, said).await;
+            } else {
+                dm::on_room_message(kk, room, &event.sender, &event.event_id, said).await;
+            }
+        }
+    }
 }
 
 /// Answer an admin's command (or upload) where it came from. In their
@@ -390,18 +415,11 @@ mod tests {
     #[test]
     fn only_admins_in_their_verified_chat_reach_admin_commands() {
         // The console said: an admin, in their verified, encrypted chat.
-        assert_eq!(
-            route(Dispatch::AdminDm, "!kk rooms add !r:x"),
-            Some(Route::Admin)
-        );
+        assert_eq!(route(true, "!kk rooms add !r:x"), Route::Admin);
         // Anyone else: a resident in their chat, anyone in a room, is
         // routed as a normal message (and told `!kk` is for admins).
-        assert_eq!(
-            route(Dispatch::Continue, "!kk rooms add !r:x"),
-            Some(Route::Normal)
-        );
-        assert_eq!(route(Dispatch::AdminDm, "!menu"), Some(Route::Normal));
-        assert_eq!(route(Dispatch::Handled, "!admin status"), None);
+        assert_eq!(route(false, "!kk rooms add !r:x"), Route::Normal);
+        assert_eq!(route(true, "!menu"), Route::Normal);
         assert!(!is_admin_command("!kkk"));
     }
 }

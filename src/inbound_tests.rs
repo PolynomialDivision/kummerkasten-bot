@@ -17,7 +17,7 @@ use mxbot_common::{
     rooms::DynamicRooms,
     settings::Settings,
     testing::{
-        events, sdk_test::event_factory::EventFactory, security, sync_timeline, wiremock,
+        deliver, events, sdk_test::event_factory::EventFactory, security, sync_timeline, wiremock,
         Homeserver, Sent, BOT_USER,
     },
     Bot,
@@ -49,6 +49,9 @@ struct Bench {
     server: Homeserver,
     bot: Bot,
     kk: Kk,
+    inbound: mxbot_common::dispatch::Inbound,
+    /// The pipeline's clock: this time at this instant of tokio's clock.
+    clock: (std::time::SystemTime, tokio::time::Instant),
     /// How many of the server's sends the test has looked at.
     looked: Mutex<usize>,
     _dir: tempfile::TempDir,
@@ -190,11 +193,14 @@ async fn kummerkasten_bot() -> Bench {
         managed_rooms: None,
         calendar: Arc::default(),
     };
-    crate::install_handlers(&bot, &kk);
+    let clock = (std::time::SystemTime::now(), tokio::time::Instant::now());
+    let inbound = receiving(&bot, &kk, clock).await;
     let bench = Bench {
         server,
         bot,
         kk,
+        inbound,
+        clock,
         looked: Mutex::new(0),
         _dir: dir,
     };
@@ -221,14 +227,14 @@ async fn kummerkasten_bot() -> Bench {
 impl Bench {
     /// `events` in `room`, one sync, handled.
     async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
     /// What the bot sent since the last look, one line each: `<room> <what>`.
@@ -270,6 +276,22 @@ impl Bench {
             .unwrap_or_default();
         (screen, buttons.into_iter().map(|(key, _)| key).collect())
     }
+}
+
+/// The bot's pipeline as `main` starts it, its clock going with tokio's (which [`pass`]
+/// moves on).
+async fn receiving(
+    bot: &Bot,
+    kk: &Kk,
+    (base, start): (std::time::SystemTime, tokio::time::Instant),
+) -> mxbot_common::dispatch::Inbound {
+    crate::inbound(bot, kk)
+        .await
+        .unwrap()
+        .clock(move || base + start.elapsed())
+        .start()
+        .await
+        .unwrap()
 }
 
 fn label(room_id: &RoomId) -> &'static str {
@@ -538,31 +560,24 @@ async fn admin_commands_come_from_the_admins_direct_chat_only() {
     assert_eq!(bench.sends().await, Vec::<String>::new());
 }
 
-#[tokio::test]
-async fn a_resident_from_another_server_is_greeted_twenty_seconds_after_joining() {
-    let bench = kummerkasten_bot().await;
+/// The far resident joins their chat; the server gives the join out again when asked.
+async fn far_join(bench: &Bench) -> Raw<AnySyncTimelineEvent> {
     let join = from(FAR_CHAT, FAR)
         .member(user(FAR))
         .event_id(event_id!("$far-join"))
         .into_raw_sync();
-    bench
-        .server
-        .server()
-        .mock_room_event()
-        .match_event_id()
-        .ok(
-            mxbot_common::matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(
-                join.clone(),
-            ),
-        )
-        .mount()
+    let body: serde_json::Value = serde_json::from_str(join.json().get()).unwrap();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/rooms/[^/]+/event/[^/]+$"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+        .mount(bench.server.server().server())
         .await;
-    bench.deliver(FAR_CHAT, vec![join]).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    pass(19).await;
-    assert_eq!(bench.sends().await, Vec::<String>::new(), "not yet");
-    pass(3).await;
-    // a chat with someone from elsewhere: the bot asks for their keys first
+    join
+}
+
+/// What the bot sent until the far chat has its introduction and menu (at most 30 s: a chat
+/// with someone from elsewhere, the bot asks for their keys first).
+async fn greeted(bench: &Bench) -> Vec<String> {
     let mut sent = Vec::new();
     for _ in 0..300 {
         sent.extend(bench.sends().await);
@@ -571,6 +586,19 @@ async fn a_resident_from_another_server_is_greeted_twenty_seconds_after_joining(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    sent
+}
+
+#[tokio::test]
+async fn a_resident_from_another_server_is_greeted_twenty_seconds_after_joining() {
+    let bench = kummerkasten_bot().await;
+    let join = far_join(&bench).await;
+    bench.deliver(FAR_CHAT, vec![join]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pass(19).await;
+    assert_eq!(bench.sends().await, Vec::<String>::new(), "not yet");
+    pass(3).await;
+    let sent = greeted(&bench).await;
     assert!(
         count(&sent, "far-chat m.room.encrypted") >= 2,
         "the introduction and the menu: {sent:?}"
@@ -586,4 +614,43 @@ async fn pass(secs: u64) {
         tokio::task::yield_now().await;
     }
     tokio::time::resume();
+}
+
+// ── What changes with the pipeline ──────────────────────────────────────────
+
+#[tokio::test]
+async fn a_command_sent_in_the_clear_into_an_encrypted_chat_is_not_answered() {
+    let bench = kummerkasten_bot().await;
+    bench
+        .deliver(
+            CHAT,
+            vec![from(CHAT, ALICE)
+                .text_msg("!kk round")
+                .event_id(event_id!("$clear-kk"))
+                .into_raw_sync()],
+        )
+        .await;
+    // before: "🔒 `!kk` is for admins, …" into the chat
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_resident_from_another_server_is_greeted_also_after_a_restart_meanwhile() {
+    let mut bench = kummerkasten_bot().await;
+    let join = far_join(&bench).await;
+    bench.deliver(FAR_CHAT, vec![join]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // the process ends 5 s after the join and starts again
+    bench.inbound.abort();
+    pass(5).await;
+    bench.inbound = receiving(&bench.bot, &bench.kk, bench.clock).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pass(13).await;
+    assert_eq!(bench.sends().await, Vec::<String>::new(), "not yet");
+    pass(4).await;
+    let sent = greeted(&bench).await;
+    assert!(
+        count(&sent, "far-chat m.room.encrypted") >= 2,
+        "20 s after the join, across the restart: {sent:?}"
+    );
 }

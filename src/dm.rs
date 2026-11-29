@@ -9,20 +9,15 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mxbot_common::{
+    dispatch::{Member, Reaction, Said},
     matrix_sdk::{
         self,
-        deserialized_responses::EncryptionInfo,
         room::{IncludeRelations, RelationsOptions},
         ruma::{
             api::error::ErrorKind,
             events::{
-                reaction::{OriginalSyncReactionEvent, SyncReactionEvent},
-                relation::RelationType,
-                room::{
-                    member::{MembershipState, OriginalSyncRoomMemberEvent},
-                    message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
-                },
-                AnySyncMessageLikeEvent, AnySyncTimelineEvent,
+                reaction::SyncReactionEvent, relation::RelationType, room::member::MembershipState,
+                room::message::MessageType, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
             },
             OwnedEventId, OwnedRoomId, OwnedUserId, RoomVersionId, TransactionId, UInt, UserId,
         },
@@ -33,7 +28,7 @@ use mxbot_common::{
     send::{self, SendKey},
     settings::Settings,
 };
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Notify, RwLock};
 
 use crate::{
     access,
@@ -67,8 +62,12 @@ pub struct Kk {
     pub engine: Engine,
     pub settings: Settings<Tunables>,
     pub rooms: DynamicRooms,
-    /// Serializes everything that changes conversations.
-    pub ops: Arc<Mutex<()>>,
+    /// Keeps what changes conversations from running into each other: the handlers of a
+    /// message, tap or join take it to read (chats side by side, each chat's events in
+    /// order in its queue), everything else that changes a conversation (the scheduler, the
+    /// calendar, opening a chat, a check-in into a chat in survey mode, screens shown again
+    /// at the start, completing a plenum) to write.
+    pub ops: Arc<RwLock<()>>,
     /// Wakes the job runner (redactions, notices).
     pub wake: Arc<Notify>,
     /// Check-in starts admins planned and haven't confirmed yet.
@@ -150,6 +149,17 @@ impl Kk {
 
     pub async fn is_chat(&self, room: &Room) -> bool {
         self.resident_of(room).await.is_some()
+    }
+
+    /// Whether the Kummerkasten takes messages and memberships from `room`: a resident's
+    /// chat or an authorized room. (Taps it takes from anywhere: an entry message decides.)
+    pub async fn takes(&self, room: &Room) -> bool {
+        self.is_chat(room).await
+            || self
+                .authorized_rooms()
+                .await
+                .iter()
+                .any(|r| r == room.room_id())
     }
 }
 
@@ -524,18 +534,14 @@ async fn server_buttons(
 }
 
 /// One of the bot's own messages in a chat came back through sync: the
-/// screen it shows (the message, or the one it edits) is in sight now.
-pub async fn on_own_message(kk: &Kk, room: &Room, ev: &OriginalSyncRoomMessageEvent) {
+/// screen it shows (`screen`: the message, or the one it edits) is in sight now.
+pub async fn on_own_message(kk: &Kk, room: &Room, screen: &OwnedEventId) {
     if !kk.is_chat(room).await {
         return;
     }
-    let screen = match &ev.content.relates_to {
-        Some(Relation::Replacement(replacement)) => replacement.event_id.to_string(),
-        _ => ev.event_id.to_string(),
-    };
     if let Err(error) = kk
         .engine
-        .screen_echoed(room.room_id().as_str(), &screen)
+        .screen_echoed(room.room_id().as_str(), screen.as_str())
         .await
     {
         tracing::error!(%error, "Could not note an echoed screen");
@@ -570,7 +576,7 @@ pub async fn resume_screens(kk: &Kk) {
         let Ok(user) = OwnedUserId::try_from(mxid.as_str()) else {
             continue;
         };
-        let _op = kk.ops.lock().await;
+        let _op = kk.ops.write().await;
         let Some(who) = kk.who(&user).await else {
             continue;
         };
@@ -645,35 +651,30 @@ async fn lock(kk: &Kk, room: &Room, mxid: &str) {
     kk.wake.notify_one();
 }
 
-/// A message in a resident's chat.
+/// A message `event_id` from `sender` in a resident's chat (an encrypted one: the pipeline
+/// leaves out what came in the clear into an encrypted room).
 pub async fn on_message(
     kk: &Kk,
     room: &Room,
-    ev: &OriginalSyncRoomMessageEvent,
-    encryption: Option<&EncryptionInfo>,
+    sender: &UserId,
+    event_id: &OwnedEventId,
+    said: &Said,
 ) {
-    let MessageType::Text(text) = &ev.content.msgtype else {
+    let MessageType::Text(text) = said.msgtype() else {
         return;
     };
-    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
-        return;
-    }
     let Some(resident) = kk.resident_of(room).await else {
         return;
     };
-    if resident.mxid != ev.sender.as_str() || encryption.is_none() {
+    if resident.mxid != sender.as_str() {
         return;
     }
-    let _op = kk.ops.lock().await;
-    let event_id = ev.event_id.to_string();
-    let first = {
-        let id = event_id.clone();
-        kk.engine.db.run(move |c| store::first_time(c, &id)).await
-    };
-    if !first.unwrap_or(false) || !kk.chat_is_private(room, &ev.sender).await {
+    let _op = kk.ops.read().await;
+    let event_id = event_id.to_string();
+    if !kk.chat_is_private(room, sender).await {
         return;
     }
-    let who = match kk.who_checked(&ev.sender).await {
+    let who = match kk.who_checked(sender).await {
         Ok(Some(who)) => who,
         Ok(None) => {
             lock(kk, room, &resident.mxid).await;
@@ -763,46 +764,47 @@ pub async fn on_message(
 /// back: a redaction the bot ignores. Taking it away first would open a
 /// moment in which the old screen still shows but a tap lands on the new
 /// one (1️⃣ on the topic list choosing location 1️⃣).
-pub async fn on_reaction(kk: &Kk, room: &Room, ev: &OriginalSyncReactionEvent) {
+pub async fn on_reaction(
+    kk: &Kk,
+    room: &Room,
+    sender: &UserId,
+    tap: &OwnedEventId,
+    reaction: &Reaction,
+) {
     let Some(resident) = kk.resident_of(room).await else {
         return;
     };
-    if resident.mxid != ev.sender.as_str() {
+    if resident.mxid != sender.as_str() {
         return;
     }
-    let _op = kk.ops.lock().await;
-    let target = ev.content.relates_to.event_id.to_string();
+    let _op = kk.ops.read().await;
+    let target = reaction.target.to_string();
     let live = kk.engine.screen_event(&resident.mxid).await.ok().flatten();
     let on_screen = live.is_some_and(|(room_id, event_id)| {
         room_id == room.room_id().as_str() && event_id == target
     });
     // 📊 on a check-in notice or reminder.
-    let checkin =
-        if on_screen || !screens::same_key(&ev.content.relates_to.key, screens::START_CHECKIN) {
-            None
-        } else {
-            let room_id = room.room_id().to_string();
-            kk.engine
-                .db
-                .run(move |c| {
-                    let _ = &room_id;
-                    checkins::message_run(c, &target)
-                })
-                .await
-                .ok()
-                .flatten()
-        };
+    let checkin = if on_screen || !screens::same_key(&reaction.key, screens::START_CHECKIN) {
+        None
+    } else {
+        let room_id = room.room_id().to_string();
+        kk.engine
+            .db
+            .run(move |c| {
+                let _ = &room_id;
+                checkins::message_run(c, &target)
+            })
+            .await
+            .ok()
+            .flatten()
+    };
     if !on_screen && checkin.is_none() {
         return;
     }
-    let first = {
-        let id = ev.event_id.to_string();
-        kk.engine.db.run(move |c| store::first_time(c, &id)).await
-    };
-    if !first.unwrap_or(false) || !kk.chat_is_private(room, &ev.sender).await {
+    if !kk.chat_is_private(room, sender).await {
         return;
     }
-    let who = match kk.who_checked(&ev.sender).await {
+    let who = match kk.who_checked(sender).await {
         Ok(Some(who)) => who,
         Ok(None) => {
             lock(kk, room, &resident.mxid).await;
@@ -810,12 +812,12 @@ pub async fn on_reaction(kk: &Kk, room: &Room, ev: &OriginalSyncReactionEvent) {
         }
         Err(_) => {
             deliver(kk, room, &resident.mxid, vec![Msg::note(UNSURE)]).await;
-            consume(kk, room, &ev.event_id).await;
+            consume(kk, room, tap).await;
             return;
         }
     };
     let ttl = kk.settings.get().session_ttl();
-    let key = ev.content.relates_to.key.clone();
+    let key = reaction.key.clone();
     let room_id = room.room_id().as_str();
     let result = match checkin {
         Some(run) => {
@@ -844,7 +846,7 @@ pub async fn on_reaction(kk: &Kk, room: &Room, ev: &OriginalSyncReactionEvent) {
         }
     };
     if pressed {
-        consume(kk, room, &ev.event_id).await;
+        consume(kk, room, tap).await;
     }
     kk.wake.notify_one();
 }
@@ -860,9 +862,8 @@ pub const FEDERATED_JOIN_GRACE: std::time::Duration = std::time::Duration::from_
 
 /// Whether a membership event is someone from another homeserver joining:
 /// that one waits [`FEDERATED_JOIN_GRACE`] before it is handled.
-pub fn waits_after_join(bot: &UserId, ev: &OriginalSyncRoomMemberEvent) -> bool {
-    ev.content.membership == MembershipState::Join
-        && ev.state_key.server_name() != bot.server_name()
+pub fn waits_after_join(bot: &UserId, member: &Member) -> bool {
+    member.membership == MembershipState::Join && member.user.server_name() != bot.server_name()
 }
 
 /// `!kk checkin remind <n>`: check-in `run_id`'s reminder now, into every
@@ -929,20 +930,20 @@ pub async fn remind_now(kk: &Kk, run_id: i64) -> Result<(usize, usize, usize)> {
 }
 
 /// Someone joined or left a resident's chat.
-pub async fn on_member(kk: &Kk, room: &Room, ev: &OriginalSyncRoomMemberEvent) {
+pub async fn on_member(kk: &Kk, room: &Room, member: &Member) {
     let Some(resident) = kk.resident_of(room).await else {
         return;
     };
-    if ev.state_key.as_str() != resident.mxid {
+    if member.user.as_str() != resident.mxid {
         return;
     }
-    let _op = kk.ops.lock().await;
+    let _op = kk.ops.read().await;
     let mxid = resident.mxid.clone();
-    match ev.content.membership {
+    match member.membership {
         MembershipState::Join if !resident.dm_joined => {
             let m = mxid.clone();
             let _ = kk.engine.db.run(move |c| store::set_joined(c, &m)).await;
-            let who = match kk.who_checked(&ev.state_key).await {
+            let who = match kk.who_checked(&member.user).await {
                 Ok(Some(who)) => who,
                 Ok(None) => {
                     lock(kk, room, &mxid).await;
@@ -1054,7 +1055,7 @@ pub async fn open_chat_at(kk: &Kk, user: &UserId, at: Option<MenuItem>) -> Resul
             .filter(|r| r.state() == RoomState::Joined);
         if let Some(room) = room {
             if resident.dm_joined && kk.chat_is_private(&room, user).await {
-                let _op = kk.ops.lock().await;
+                let _op = kk.ops.write().await;
                 let menu = match at {
                     Some(item) => {
                         kk.engine
@@ -1092,46 +1093,40 @@ pub async fn open_chat_at(kk: &Kk, user: &UserId, at: Option<MenuItem>) -> Resul
 }
 
 /// `!kummerkasten` in an authorized room: open their chat, nod with 📬.
-pub async fn on_room_message(kk: &Kk, room: &Room, ev: &OriginalSyncRoomMessageEvent) {
-    let MessageType::Text(text) = &ev.content.msgtype else {
+pub async fn on_room_message(
+    kk: &Kk,
+    room: &Room,
+    sender: &UserId,
+    event_id: &OwnedEventId,
+    said: &Said,
+) {
+    let MessageType::Text(text) = said.msgtype() else {
         return;
     };
     if !text.body.trim().eq_ignore_ascii_case("!kummerkasten") {
         return;
     }
-    if !kk
-        .authorized_rooms()
-        .await
-        .iter()
-        .any(|r| r == room.room_id())
-    {
-        return;
-    }
-    let first = {
-        let id = ev.event_id.to_string();
-        kk.engine.db.run(move |c| store::first_time(c, &id)).await
-    };
-    if !first.unwrap_or(false) {
-        return;
-    }
-    match open_chat(kk, &ev.sender).await {
+    match open_chat(kk, sender).await {
         Ok(Opened::Locked | Opened::Nothing) => {}
         Ok(_) => {
-            let _ = reaction::react(room, &ev.event_id, "📬", &SendKey::fresh()).await;
+            let _ = reaction::react(room, event_id, "📬", &SendKey::fresh()).await;
         }
         Err(error) => tracing::warn!(%error, "Could not open a Kummerkasten chat"),
     }
 }
 
 /// 📮 on an entry message (📈 / 💡 too, under a plenum summary).
-pub async fn on_entry_reaction(kk: &Kk, room: &Room, ev: &OriginalSyncReactionEvent) {
-    let Some(at) = destination(&ev.content.relates_to.key) else {
+pub async fn on_entry_reaction(
+    kk: &Kk,
+    room: &Room,
+    sender: &UserId,
+    tap: &OwnedEventId,
+    reaction: &Reaction,
+) {
+    let Some(at) = destination(&reaction.key) else {
         return;
     };
-    let (room_id, target) = (
-        room.room_id().to_string(),
-        ev.content.relates_to.event_id.to_string(),
-    );
+    let (room_id, target) = (room.room_id().to_string(), reaction.target.to_string());
     let is_entry = kk
         .engine
         .db
@@ -1141,17 +1136,10 @@ pub async fn on_entry_reaction(kk: &Kk, room: &Room, ev: &OriginalSyncReactionEv
     if !is_entry {
         return;
     }
-    let first = {
-        let id = ev.event_id.to_string();
-        kk.engine.db.run(move |c| store::first_time(c, &id)).await
-    };
-    if !first.unwrap_or(false) {
-        return;
-    }
-    if let Err(error) = open_chat_at(kk, &ev.sender, at).await {
+    if let Err(error) = open_chat_at(kk, sender, at).await {
         tracing::warn!(%error, "Could not open a Kummerkasten chat");
     }
-    consume(kk, room, &ev.event_id).await;
+    consume(kk, room, tap).await;
 }
 
 /// Post an entry message with its 📮 into an authorized room.
@@ -1322,17 +1310,11 @@ impl Homeserver for Matrix<'_> {
     }
 }
 
-/// Someone joined an authorized room: if a check-in meant for them is
+/// Someone joined an authorized room (`room`): if a check-in meant for them is
 /// open and they have no chat yet, open one (they get its notice when they
 /// accept the invitation).
-pub async fn on_authorized_join(kk: &Kk, room: &Room, ev: &OriginalSyncRoomMemberEvent) {
-    if ev.content.membership != MembershipState::Join
-        || !kk
-            .authorized_rooms()
-            .await
-            .iter()
-            .any(|r| r == room.room_id())
-    {
+pub async fn on_authorized_join(kk: &Kk, member: &Member) {
+    if member.membership != MembershipState::Join {
         return;
     }
     let targets = kk
@@ -1349,7 +1331,7 @@ pub async fn on_authorized_join(kk: &Kk, room: &Room, ev: &OriginalSyncRoomMembe
         .unwrap_or_default();
     let hs = Matrix {
         kk,
-        only: Some(ev.state_key.clone()),
+        only: Some(member.user.clone()),
     };
     for target in targets {
         match reconcile::reconcile(&kk.engine.db, &hs, &target).await {
@@ -1446,7 +1428,7 @@ async fn tell_survey(
     txn: &TransactionId,
 ) -> Told {
     // The outbox doesn't hold `ops`; this changes the conversation.
-    let _op = kk.ops.lock().await;
+    let _op = kk.ops.write().await;
     let ttl = kk.settings.get().session_ttl();
     let msgs = match kk
         .engine
@@ -1549,16 +1531,13 @@ mod tests {
     };
     use mxbot_common::private::choose_room_version;
 
-    fn member(user: &str, membership: &str) -> OriginalSyncRoomMemberEvent {
-        serde_json::from_value(serde_json::json!({
-            "type": "m.room.member",
-            "event_id": "$e:example.org",
-            "sender": user,
-            "state_key": user,
-            "origin_server_ts": 1,
-            "content": {"membership": membership},
-        }))
-        .unwrap()
+    fn member(user: &str, membership: &str) -> Member {
+        Member {
+            user: UserId::parse(user).unwrap(),
+            membership: MembershipState::from(membership),
+            before: None,
+            display_name: None,
+        }
     }
 
     #[test]

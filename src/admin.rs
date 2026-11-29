@@ -300,6 +300,9 @@ async fn dispatch(kk: &Kk, sender: &OwnedUserId, line: &str) -> Result<String> {
         }
         ["plenum", "complete", id] => {
             let id = number(id)?;
+            // As the scheduler's completion: no chat's handler halfway through meanwhile
+            // (what it sends after the clearing would stay).
+            let _op = kk.ops.write().await;
             let done = kk
                 .engine
                 .db

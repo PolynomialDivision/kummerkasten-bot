@@ -437,8 +437,26 @@ pub fn holds_keyed_data(conn: &Connection) -> Result<bool> {
 }
 
 // ── Handled events ──────────────────────────────────────────────────────────
+//
+// `processed_events` was the bot's own register of handled Matrix events. The inbound
+// pipeline's ledger took over (`main.rs`: the register is handed to it at every start); the
+// table is no longer written and empties as the scheduler prunes it.
 
-/// `true` the first time `event_id` is seen; `false` for a re-delivery.
+/// The register: each handled event with when it was seen.
+pub fn processed(conn: &Connection) -> Result<Vec<(String, DateTime<Utc>)>> {
+    let mut statement = conn.prepare("SELECT event_id, seen_at FROM processed_events")?;
+    let rows = statement
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, seen)| Some((id, time::parse_text(&seen).ok()?)))
+        .collect())
+}
+
+/// How the bot noted a handled event before the pipeline: `true` the first time `event_id`
+/// is seen (tests: a register as an older image left it).
+#[cfg(test)]
 pub fn first_time(conn: &Connection, event_id: &str) -> Result<bool> {
     Ok(conn.execute(
         "INSERT OR IGNORE INTO processed_events (event_id, seen_at) VALUES (?1, ?2)",

@@ -177,7 +177,7 @@ pub async fn sync(kk: &Kk, reader: &mut Reader) {
         Ok(occurrences) => {
             let in_view = occurrences.len();
             let until = plenums::window_end(zone, now);
-            let _op = kk.ops.lock().await;
+            let _op = kk.ops.write().await;
             kk.engine
                 .db
                 .run(move |c| plenums::sync_calendar(c, &occurrences, zone, until, now))

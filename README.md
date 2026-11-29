@@ -88,7 +88,8 @@ offer to share an answer as an idea, no ❌ (stopping is simply not
 answering).
 
 * **From another homeserver.** Someone from matrix.org who accepts their
-  chat gets the check-in 20 seconds later, not at once: sent in the same
+  chat gets the check-in 20 seconds later, not at once (also when the bot
+  restarts meanwhile): sent in the same
   second, it never reached their server (2026-10-20). `!kk checkin remind`
   brings it to those who got an empty chat before that.
 * **Pausing is fine.** A half-answered check-in waits until it closes, also
@@ -612,8 +613,16 @@ participations (run, HMAC key)        responses (UUID) ── answers ── ans
   highest number"), and only the bot may invite, change state or kick.
 * Nobody but admins may invite the bot; `"all"` in the invite lists is
   refused at startup. Rooms are authorized by admins at runtime.
-* Matrix events are handled once (`processed_events`), so a re-delivery
-  after a restart doesn't run anything twice.
+* Matrix events are handled once, so a re-delivery after a restart doesn't
+  run anything twice: the inbound pipeline's ledger (`store/inbound.sqlite3`,
+  mxbot-common) keeps a handled event's ID and when it was seen, nothing
+  else, for 30 days, as the bot's own `processed_events` did (taken over at
+  the update, no longer written). Only while an event is being handled
+  (seconds, or until the next start if the bot stops meanwhile), waits for
+  its room key (about an hour at most) or for its second try (a join from
+  another homeserver: 20 seconds), its row also names the room;
+  SQLite's `secure_delete` is on there too. Messages that arrive in the
+  clear into an encrypted room are left alone, taps are not.
 
 **Honest limits**
 

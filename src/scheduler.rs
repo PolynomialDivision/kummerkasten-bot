@@ -110,7 +110,7 @@ async fn tick(kk: &Kk) {
 /// The round invariant, completions that are due. (The plenums themselves
 /// come from the calendar: `calendar::run`.)
 async fn plenum_clock(kk: &Kk) {
-    let _op = kk.ops.lock().await;
+    let _op = kk.ops.write().await;
     let zone = kk.engine.zone;
     let settings = kk.settings.get();
     let complete_at = settings.complete_at();
@@ -579,7 +579,7 @@ async fn send_item(kk: &Kk, item: &outbox::Item) -> dm::Told {
 }
 
 async fn expire_drafts(kk: &Kk) {
-    let _op = kk.ops.lock().await;
+    let _op = kk.ops.write().await;
     let ttl = kk.settings.get().session_ttl();
     let stale = match kk.engine.expire(Utc::now(), ttl).await {
         Ok(stale) => stale,
@@ -743,7 +743,7 @@ async fn post_notices(kk: &Kk) {
         }
     };
     for resident in pending {
-        let _op = kk.ops.lock().await;
+        let _op = kk.ops.write().await;
         let m = resident.mxid.clone();
         // Cleared first: a crash below means no notice, never two.
         if let Err(error) = kk.engine.db.run(move |c| store::clear_notice(c, &m)).await {
