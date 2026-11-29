@@ -258,6 +258,24 @@ async fn inbound(bot: &Bot, kk: &dm::Kk) -> Result<InboundBuilder> {
         .keep_handled(KEEP_HANDLED)
         .keep_ids_only()
         .handled_before_at(handled)
+        // Taps the sync left out (a restart, a gap), read back from the server on the live
+        // screens and the entry messages; kept like any other (their IDs only).
+        .recover_reactions({
+            let kk = kk.clone();
+            move |room: OwnedRoomId| {
+                let kk = kk.clone();
+                async move {
+                    kk.engine
+                        .db
+                        .run(move |c| store::tracked_taps(c, room.as_str()))
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|id| OwnedEventId::try_from(id).ok())
+                        .collect()
+                }
+            }
+        })
         .rooms(Rooms::check_kind({
             let kk = kk.clone();
             move |event: Event, kind: Kind| {

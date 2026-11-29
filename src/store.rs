@@ -481,6 +481,21 @@ pub fn add_entry(conn: &Connection, room_id: &str, event_id: &str) -> Result<()>
     Ok(())
 }
 
+/// The bot's messages in `room_id` whose taps it still acts on (event IDs): the live screen of
+/// the resident whose chat it is, and the entry messages of an authorized room.
+pub fn tracked_taps(conn: &Connection, room_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.screen_event_id FROM sessions s JOIN residents r ON r.mxid = s.mxid
+          WHERE r.dm_room_id = ?1 AND s.room_id = ?1 AND s.screen_event_id IS NOT NULL
+         UNION ALL
+         SELECT event_id FROM entry_messages WHERE room_id = ?1",
+    )?;
+    let ids = stmt
+        .query_map([room_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(ids)
+}
+
 pub fn is_entry(conn: &Connection, room_id: &str, event_id: &str) -> Result<bool> {
     Ok(conn
         .query_row(

@@ -623,6 +623,10 @@ participations (run, HMAC key)        responses (UUID) ── answers ── ans
   another homeserver: 20 seconds), its row also names the room;
   SQLite's `secure_delete` is on there too. Messages that arrive in the
   clear into an encrypted room are left alone, taps are not.
+* Taps the bot missed (a restart, a gap in its sync) on a resident's live
+  screen or on an entry message are read back from the homeserver at the
+  start and after the gap, and handled once like any other; nothing more is
+  kept of them.
 
 **Honest limits**
 

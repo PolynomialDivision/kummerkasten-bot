@@ -686,3 +686,97 @@ async fn a_message_in_the_clear_is_dropped_in_a_chat_the_store_knows_as_unencryp
         .await;
     assert_eq!(bench.sends().await, Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn a_tap_on_her_screen_in_a_sync_gap_moves_her_on_once_and_is_kept_as_an_id_only() {
+    use mxbot_common::matrix_sdk::test_utils::mocks::RoomRelationsResponseTemplate;
+    let bench = kummerkasten_bot().await;
+    let (screen, buttons) = bench.screen().await;
+    let key = buttons.first().expect("the menu has buttons").clone();
+    let before = bench.flow().await;
+    let now = u64::from(mxbot_common::matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
+    let tap = |sender: &str, tap: &str, ms_ago: u64| {
+        from(CHAT, sender)
+            .server_ts(now - ms_ago)
+            .reaction(id(&screen), &key)
+            .event_id(OwnedEventId::try_from(tap).unwrap())
+            .into_raw_timeline()
+    };
+    let gap = |name: &'static str| {
+        mxbot_common::testing::deliver_after_gap(
+            bench.server.server(),
+            &bench.bot.client,
+            &bench.inbound,
+            room(CHAT),
+            name,
+            vec![],
+        )
+    };
+    let relations = |taps| {
+        bench
+            .server
+            .server()
+            .mock_room_relations()
+            .expect_any_access_token()
+            .match_target_event(OwnedEventId::try_from(screen.as_str()).unwrap())
+            .ok(RoomRelationsResponseTemplate::default().events(taps))
+            .mock_once()
+    };
+    // a gap with only her tap from before the bot's ledger first started, and Bob's: nothing
+    relations(vec![
+        tap(BOB, "$bob-tap", 0),
+        tap(ALICE, "$before", 10 * 60_000),
+    ])
+    .mount()
+    .await;
+    gap("first").await;
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+    assert_eq!(bench.flow().await, before);
+    // a gap with her tap in it: she moves on, once
+    relations(vec![
+        tap(ALICE, "$gap-tap", 0),
+        tap(BOB, "$bob-tap", 0),
+        tap(ALICE, "$before", 10 * 60_000),
+    ])
+    .mount()
+    .await;
+    gap("second").await;
+    let sent = bench.sends().await;
+    assert!(count(&sent, "chat m.room.encrypted") > 0, "{sent:?}");
+    let moved = bench.flow().await;
+    assert_ne!(moved, before, "the tap moved her on");
+    // the same tap live: nothing more
+    bench
+        .deliver(
+            CHAT,
+            vec![from(CHAT, ALICE)
+                .reaction(id(&screen), &key)
+                .event_id(event_id!("$gap-tap"))
+                .into_raw_sync()],
+        )
+        .await;
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+    assert_eq!(bench.flow().await, moved);
+    // the ledger keeps of the tap it read back what it keeps of any: its ID, no room, no time
+    let ledger = rusqlite::Connection::open(bench._dir.path().join("inbound.sqlite3")).unwrap();
+    let row: (String, Option<i64>) = ledger
+        .query_row(
+            "SELECT room_id, sent_at FROM inbound_events WHERE event_id = '$gap-tap'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (String::new(), None));
+    // what the bot asks the server for: her (new) screen in her chat, the entry message in the
+    // house room, nothing elsewhere
+    let tracked = |room: &'static str| {
+        bench
+            .kk
+            .engine
+            .db
+            .run(move |c| store::tracked_taps(c, room))
+    };
+    assert_eq!(tracked(CHAT).await.unwrap(), [bench.screen().await.0]);
+    assert_eq!(tracked(HOUSE).await.unwrap().len(), 1);
+    assert!(tracked(OTHER).await.unwrap().is_empty());
+}
