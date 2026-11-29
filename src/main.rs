@@ -311,6 +311,9 @@ async fn main() -> Result<()> {
     }
     // Screens a crash left behind, before anyone taps on them.
     dm::resume_screens(&kk).await;
+    // A message a stop interrupted while it was being sent goes again with its transaction
+    // ID (one event).
+    outbox::outbox(&kk.engine.db).reconcile().await?;
     // The calendar first, so the clock never announces a date it would
     // change a moment later. Both run as long as the bot: one that ends ends
     // the bot (Docker starts it again), one without a round in time makes

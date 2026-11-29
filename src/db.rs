@@ -15,7 +15,7 @@ use rusqlite::Connection;
 pub use mxbot_common::sqlite::Db;
 
 /// Migrations in order. Never edit one that has shipped: add the next.
-const MIGRATIONS: &[(i64, &str)] = &[
+pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/001_initial.sql")),
     (2, include_str!("../migrations/002_checkins.sql")),
     (3, include_str!("../migrations/003_plenum_changes.sql")),
@@ -28,6 +28,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (7, include_str!("../migrations/007_pending_screens.sql")),
     (8, include_str!("../migrations/008_echoed_screens.sql")),
     (9, include_str!("../migrations/009_calendar_plenums.sql")),
+    // the shared outbox's table (mxbot_common::outbox), then the old outbox moved onto it
+    (10, mxbot_common::outbox::sqlite::SCHEMA),
+    (11, include_str!("../migrations/011_shared_outbox.sql")),
 ];
 
 /// `secure_delete` asks SQLite to overwrite deleted content in the main
@@ -310,8 +313,8 @@ mod tests {
             .query_row("SELECT count(*) FROM plenums", [], |r| r.get(0))
             .unwrap();
 
-        // The new image: migration 9, then the calendar.
-        assert_eq!(migrate(&mut conn).unwrap(), 1);
+        // The new image: migration 9 (and the ones after it), then the calendar.
+        assert_eq!(migrate(&mut conn).unwrap(), MIGRATIONS.len() - 8);
         let now = at(2026, 10, 22, 12);
         // An empty (or not yet filled) calendar changes nothing.
         assert!(!read(&mut conn, &[], now).changed());
@@ -492,7 +495,7 @@ mod tests {
     async fn databases_the_old_code_made_open_as_before() {
         let dir = tempfile::tempdir().unwrap();
         let reference = shape(&old_open(&dir.path().join("old.sqlite"), MIGRATIONS.len()));
-        assert_eq!(reference.1, (1..=9).collect::<Vec<i64>>());
+        assert_eq!(reference.1, (1..=11).collect::<Vec<i64>>());
         assert_eq!(reference.2, 0);
         // A fresh database ends up as the old code made it.
         let db = open(&dir.path().join("fresh.sqlite")).await.unwrap();

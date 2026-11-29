@@ -469,13 +469,16 @@ participations (run, HMAC key)        responses (UUID) ── answers ── ans
   hour after it opens; the reminder comes after it opens.
 * Notices, reminders and announcements go out **per run in one batch**,
   queued in the **outbox** in the transaction that marks them due. The
-  outbox decides who gets it when it goes out, checks each person right
-  before (access, target, not answered yet), retries what failed (1, 2, 4 …
+  bot decides who gets it when it goes out (one message per chat or room in
+  the shared outbox of mxbot-common), checks each person right before
+  (access, target, not answered yet), retries what failed (1, 2, 4 …
   minutes, then every 6 hours, never given up: only the sender drops what
-  isn't needed any more) and sends each message with its own Matrix
-  transaction ID, so a crash neither loses nor doubles it. The plenum
-  summary and its updates go the same way. `!kk round` shows how many are
-  waiting and how many have been failing for hours.
+  isn't needed any more; a message into a room the bot was removed from is
+  given up) and sends each message with its own Matrix transaction ID, so a
+  crash neither loses nor doubles it. Per room, messages go out in the order
+  they were queued. The plenum summary and its updates go the same way.
+  `!kk round` shows how many are waiting and how many have been failing for
+  hours.
 * **One chat per eligible resident.** Before a check-in's notices go out,
   the bot lists who is in the authorized rooms, checks each again with the
   server, keeps those the check-in is for, and creates the encrypted chat

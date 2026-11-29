@@ -6,8 +6,9 @@
 //! All of it is driven by state in the database, so a restart in the middle
 //! simply carries on. Batches (check-in notices, reminders, announcements,
 //! plenum summaries and updates) are marked and queued in the outbox in one
-//! transaction; the outbox sends them, retrying, each with its own Matrix
-//! transaction ID, so a crash neither loses nor (as a rule) doubles one.
+//! transaction; the shared outbox (`mxbot_common::outbox`) sends them, retrying,
+//! each with its own Matrix transaction ID, so a crash neither loses nor (as a
+//! rule) doubles one.
 //! Redactions that fail are retried with a growing wait, never forgotten
 //! while the message is still there; a chat a resident left is left only
 //! once it is redacted.
@@ -17,10 +18,11 @@ use std::{sync::Mutex, time::Duration};
 use chrono::Utc;
 use mxbot_common::{
     matrix_sdk::{
-        ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId},
-        RoomState,
+        ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
+        Room, RoomState,
     },
-    send::{self, SendKey},
+    outbox::{Row, Sender, Sent},
+    send::{self, Retry, SendKey},
     status,
     supervise::Alive,
 };
@@ -81,15 +83,11 @@ fn take_failure() -> Option<String> {
         .take()
 }
 
-/// The outbox's waiting messages, the oldest one's age and how many are stuck, for the
-/// status file. A failed count leaves the last one.
+/// How many of the outbox's waiting messages are stuck, for the status file (the queue
+/// itself, `outbox`, is the shared outbox's). A failed count leaves the last one.
 async fn report_outbox(kk: &Kk) {
-    match kk.engine.db.run(|c| outbox::backlog(c)).await {
-        Ok((pending, stuck, oldest)) => {
-            let age = oldest.map(|at| (Utc::now() - at).to_std().unwrap_or_default());
-            status::queue("outbox").set(pending.max(0) as u64, age);
-            status::gauge("outbox_stuck").set(stuck as f64);
-        }
+    match kk.engine.db.run(|c| outbox::waiting(c)).await {
+        Ok((_, stuck)) => status::gauge("outbox_stuck").set(stuck as f64),
         Err(error) => tracing::debug!(%error, "Could not count the outbox for the status file"),
     }
 }
@@ -237,19 +235,19 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
                 continue;
             }
         };
-        let now = Utc::now();
         if let Err(error) = kk
             .engine
             .db
-            .run(move |c| outbox::expand(c, row, &targets, now))
+            .run(move |c| outbox::expand(c, row, &targets))
             .await
         {
             tracing::error!(%error, "Could not queue the messages of a batch");
             note("Could not queue the messages of a batch", &error);
         }
     }
-    let due = match kk.engine.db.run(|c| outbox::due(c, Utc::now(), 200)).await {
-        Ok(due) => due,
+    let shared = outbox::outbox(&kk.engine.db);
+    let round = match shared.deliver_with(&kk.client, &KkSender { kk }).await {
+        Ok(round) => round,
         Err(error) => {
             tracing::error!(%error, "Reading the outbox failed");
             note("Reading the outbox failed", &error);
@@ -257,37 +255,33 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
         }
     };
     let mut told = std::collections::BTreeMap::<(i64, &str), usize>::new();
-    for item in due {
-        let outcome = send_item(kk, &item).await;
-        if outcome == dm::Told::Failed {
-            note_reason(format!(
-                "an outbox message ({}) not sent",
-                item.kind.as_str()
-            ));
-        }
-        if outcome == dm::Told::Sent && item.kind.to_chats() {
-            *told.entry((item.ref_id, item.kind.as_str())).or_default() += 1;
-        }
-        let (i, now) = (item.clone(), Utc::now());
-        let saved = kk
-            .engine
-            .db
-            .run(move |c| match outcome {
-                dm::Told::Sent => outbox::sent(c, &i).map(|()| false),
-                dm::Told::NotNeeded => outbox::skipped(c, &i).map(|()| false),
-                dm::Told::Failed => outbox::failed(c, &i, now),
-            })
-            .await;
-        match saved {
-            Ok(true) => tracing::warn!(
-                kind = item.kind.as_str(),
-                "A message keeps failing to send; trying again every few hours"
-            ),
-            Ok(false) => {}
-            Err(error) => {
-                tracing::error!(%error, "Could not update the outbox");
-                note("Could not update the outbox", &error);
+    let mut groups = std::collections::BTreeSet::new();
+    for row in &round.delivered {
+        if let Ok(item) = outbox::item_of(row) {
+            if item.kind.to_chats() {
+                *told.entry((item.ref_id, item.kind.as_str())).or_default() += 1;
             }
+        }
+    }
+    for row in round
+        .delivered
+        .iter()
+        .chain(&round.cancelled)
+        .chain(&round.failed)
+    {
+        groups.extend(row.group.clone());
+    }
+    for row in &round.failed {
+        // the bot was removed from the room (or the row is broken): not tried again
+        let reason = row.last_error.clone().unwrap_or_default();
+        tracing::error!(room = %row.room, "An outbox message given up: {reason}");
+        note_reason(format!("an outbox message given up: {reason}"));
+    }
+    // Nothing of the batch left to send: forget it, and with it who was told.
+    for group in groups {
+        if let Err(error) = shared.remove_group(&group).await {
+            tracing::error!(%error, "Could not update the outbox");
+            note("Could not update the outbox", &error);
         }
     }
     // Aggregate counts only (how many were told), never who.
@@ -306,8 +300,45 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
     }
 }
 
-/// Who gets a batch: residents' chats (Matrix IDs) or house rooms.
-async fn recipients(kk: &Kk, kind: outbox::Kind, ref_id: i64) -> anyhow::Result<Vec<String>> {
+/// Sends the outbox's messages: the checks right before, the text then, the buttons and
+/// records after (each send a whole, tried again under the row's transaction ID).
+struct KkSender<'a> {
+    kk: &'a Kk,
+}
+
+impl Sender for KkSender<'_> {
+    async fn send(&self, _room: &Room, row: &Row, _retry: Retry) -> Sent {
+        let item = match outbox::item_of(row) {
+            Ok(item) => item,
+            Err(error) => return Sent::Failed(format!("{error:#}")),
+        };
+        match send_item(self.kk, &item).await {
+            dm::Told::Sent => Sent::Delivered,
+            dm::Told::NotNeeded => Sent::NotNeeded,
+            dm::Told::Failed => {
+                note_reason(format!(
+                    "an outbox message ({}) not sent",
+                    item.kind.as_str()
+                ));
+                if row.attempts + 1 == outbox::STUCK_AFTER as u32 {
+                    tracing::warn!(
+                        kind = item.kind.as_str(),
+                        "A message keeps failing to send; trying again every few hours"
+                    );
+                }
+                Sent::Later(format!("sending a {} message failed", item.kind.as_str()))
+            }
+        }
+    }
+}
+
+/// Who gets a batch: residents' chats (Matrix IDs) or house rooms, each with the room it
+/// goes into.
+async fn recipients(
+    kk: &Kk,
+    kind: outbox::Kind,
+    ref_id: i64,
+) -> anyhow::Result<Vec<(String, String)>> {
     use outbox::Kind as K;
     Ok(match kind {
         K::Notice | K::Reminder => {
@@ -344,15 +375,16 @@ async fn recipients(kk: &Kk, kind: outbox::Kind, ref_id: i64) -> anyhow::Result<
             }
             // Access, target and "not answered yet" are checked per person
             // right before sending.
-            kk.engine
-                .db
-                .run(|c| store::open_chats(c))
-                .await?
-                .into_iter()
-                .map(|(mxid, _)| mxid)
-                .collect()
+            kk.engine.db.run(|c| store::open_chats(c)).await?
         }
-        K::Announcement | K::Summary => kk.engine.db.run(|c| checkins::central_rooms(c)).await?,
+        K::Announcement | K::Summary => kk
+            .engine
+            .db
+            .run(|c| checkins::central_rooms(c))
+            .await?
+            .into_iter()
+            .map(|room| (room.clone(), room))
+            .collect(),
         K::Moved | K::Cancelled => {
             // Where its summary went, else the central rooms.
             kk.engine
@@ -366,7 +398,7 @@ async fn recipients(kk: &Kk, kind: outbox::Kind, ref_id: i64) -> anyhow::Result<
                     if rooms.is_empty() {
                         rooms = checkins::central_rooms(c)?;
                     }
-                    Ok(rooms)
+                    Ok(rooms.into_iter().map(|room| (room.clone(), room)).collect())
                 })
                 .await?
         }
@@ -376,7 +408,7 @@ async fn recipients(kk: &Kk, kind: outbox::Kind, ref_id: i64) -> anyhow::Result<
 /// Send one message of the outbox.
 async fn send_item(kk: &Kk, item: &outbox::Item) -> dm::Told {
     use outbox::Kind as K;
-    let txn: OwnedTransactionId = item.txn.as_str().into();
+    let txn = item.txn.clone();
     if item.kind.to_chats() {
         let mxid = item.target.clone();
         let resident = kk

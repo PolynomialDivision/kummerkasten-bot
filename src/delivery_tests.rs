@@ -43,6 +43,8 @@ struct Sends {
     seen: Arc<Mutex<Vec<(String, String, Value)>>>,
     down: Arc<Mutex<bool>>,
     hang: Arc<Mutex<Option<Duration>>>,
+    /// Messages saying this answer 503.
+    down_for: Arc<Mutex<Option<String>>>,
 }
 
 impl Respond for Sends {
@@ -52,8 +54,10 @@ impl Respond for Sends {
         let (kind, txn) = (parts[at + 1].to_owned(), parts[at + 2].to_owned());
         let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
         let message = kind == "m.room.message";
+        let refused = matches!(&*self.down_for.lock().unwrap(),
+                               Some(text) if body.to_string().contains(text.as_str()));
         self.seen.lock().unwrap().push((kind, txn.clone(), body));
-        if message && *self.down.lock().unwrap() {
+        if message && (*self.down.lock().unwrap() || refused) {
             return ResponseTemplate::new(503)
                 .set_body_json(json!({"errcode": "M_UNKNOWN", "error": "restarting"}));
         }
@@ -79,7 +83,7 @@ impl Sends {
 }
 
 struct Setup {
-    _server: MatrixMockServer,
+    server: MatrixMockServer,
     client: Client,
     sends: Sends,
     dir: tempfile::TempDir,
@@ -104,7 +108,7 @@ impl Setup {
             .mount(server.server())
             .await;
         let s = Self {
-            _server: server,
+            server,
             client,
             sends,
             dir: tempfile::tempdir().unwrap(),
@@ -164,18 +168,40 @@ async fn queue_summary(db: &Db, plenum: i64) {
         .unwrap();
 }
 
+async fn queue_moved(db: &Db, plenum: i64) {
+    db.run(move |c| outbox::queue(c, outbox::Kind::Moved, plenum, Utc::now()))
+        .await
+        .unwrap();
+}
+
+/// The failed tries of the message into `room`.
+async fn attempts_of(db: &Db, room: &str) -> i64 {
+    let room = room.to_owned();
+    db.run(move |c| {
+        Ok(c.query_row(
+            "SELECT attempts FROM mxbot_outbox WHERE room_id = ?1",
+            [room],
+            |r| r.get(0),
+        )?)
+    })
+    .await
+    .unwrap()
+}
+
 /// The outbox's part of a tick of the clock.
 async fn round(kk: &Kk) {
     crate::scheduler::outbox_clock(kk).await;
 }
 
 /// After a start: what the bot does before its first tick.
-async fn restart(_kk: &Kk) {}
+async fn restart(kk: &Kk) {
+    outbox::outbox(&kk.engine.db).reconcile().await.unwrap();
+}
 
 /// Everything waiting is due now (its pause over).
 async fn due_now(db: &Db) {
     db.run(|c| {
-        c.execute("UPDATE outbox SET retry_at = NULL", [])?;
+        c.execute("UPDATE mxbot_outbox SET next_try_at = 0", [])?;
         Ok(())
     })
     .await
@@ -298,4 +324,252 @@ async fn a_summary_a_stop_interrupted_is_one_event_after_the_restart() {
         .unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].1, format!("$ev-{}", messages[0].1));
+}
+
+/// Only `room` is a central room.
+async fn central_only(db: &Db, room: &'static str) {
+    db.run(move |c| {
+        store::add_room(c, room, "Other", "@admin:example.org")?;
+        checkins::set_central(c, room, true)?;
+        checkins::set_central(c, HOUSE, false)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_message_for_a_room_the_bot_is_not_in_yet_waits_without_counting_a_try() {
+    let s = Setup::new().await;
+    let db = s.db().await;
+    let later = "!later:example.org";
+    central_only(&db, later).await;
+    queue_summary(&db, next_plenum(&db).await).await;
+    round(&s.kk(db.clone()).await).await;
+    assert!(s.sends.messages().is_empty());
+    assert_eq!(attempts_of(&db, later).await, 0, "waiting is not a try");
+    assert_eq!(waiting(&db).await, (1, 0));
+}
+
+#[tokio::test]
+async fn a_message_for_a_room_the_bot_was_removed_from_is_given_up() {
+    let s = Setup::new().await;
+    let gone = "!gone:example.org";
+    s.server
+        .sync_room(
+            &s.client,
+            mxbot_common::testing::sdk_test::LeftRoomBuilder::new(RoomId::parse(gone).unwrap()),
+        )
+        .await;
+    let db = s.db().await;
+    central_only(&db, gone).await;
+    queue_summary(&db, next_plenum(&db).await).await;
+    round(&s.kk(db.clone()).await).await;
+    assert!(s.sends.messages().is_empty());
+    assert_eq!(
+        waiting(&db).await,
+        (0, 0),
+        "given up, and the batch forgotten"
+    );
+}
+
+#[tokio::test]
+async fn a_message_that_waits_holds_the_ones_after_it_in_its_room() {
+    let s = Setup::new().await;
+    let db = s.db().await;
+    let plenum = next_plenum(&db).await;
+    *s.sends.down_for.lock().unwrap() = Some("feedback submissions".into());
+    queue_summary(&db, plenum).await;
+    queue_moved(&db, plenum).await;
+    let kk = s.kk(db.clone()).await;
+    round(&kk).await;
+    let bodies = |s: &Setup| -> Vec<String> {
+        s.sends
+            .messages()
+            .iter()
+            .map(|(_, _, c)| c["body"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let first = bodies(&s);
+    assert!(
+        first.iter().all(|b| b.contains("feedback submissions")),
+        "the update waits behind the summary: {first:#?}"
+    );
+    *s.sends.down_for.lock().unwrap() = None;
+    due_now(&db).await;
+    round(&kk).await;
+    let after = bodies(&s)[first.len()..].to_vec();
+    // the summary, the update, then the update's edit of the summary
+    assert_eq!(after.len(), 3, "{after:#?}");
+    assert!(
+        after[0].contains("feedback submissions"),
+        "in the order they were queued"
+    );
+    assert!(after[1].contains("Plenum update"));
+}
+
+// ── The old outbox's rows, taken over ──────────────────────────────────────
+
+/// A database as the image before the shared outbox left it (its migrations 1 to 9, as they
+/// shipped), the house's plenums and room, and the old outbox with a batch still to decide,
+/// a summary due, and a batch of notices going out: one waiting after two tries, one sent,
+/// one for a resident without a chat.
+async fn old_database(path: &std::path::Path) -> (i64, String) {
+    let mut conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
+         CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+    )
+    .unwrap();
+    for (version, sql) in &db::MIGRATIONS[..9] {
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(sql).unwrap();
+        tx.execute(
+            "INSERT INTO schema_migrations VALUES (?1, '2026-11-01T00:00:00Z')",
+            [version],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let now = Utc::now();
+    plenums::tests::read(&mut conn, &plenums::tests::house_calendar(now), now);
+    store::add_room(&conn, HOUSE, "House", "@admin:example.org").unwrap();
+    checkins::set_central(&conn, HOUSE, true).unwrap();
+    let plenum = plenums::next(&conn).unwrap().unwrap().id;
+    let created = "2026-11-28T10:00:00Z";
+    let later = crate::time::to_text(now + chrono::Duration::minutes(30));
+    conn.execute_batch(&format!(
+        "INSERT INTO residents (mxid, dm_room_id, dm_joined, created_at) VALUES
+             ('@a:example.org', '!chat-a:example.org', 1, '{created}'),
+             ('@b:example.org', NULL, 0, '{created}'),
+             ('@c:example.org', '!chat-c:example.org', 1, '{created}');
+         INSERT INTO outbox (id, kind, ref_id, target, sent, attempts, retry_at, created_at) VALUES
+             (1, 'moved', {plenum}, '', 0, 0, NULL, '{created}'),
+             (2, 'notice', 7, '@a:example.org', 0, 2, '{later}', '{created}'),
+             (3, 'notice', 7, '@b:example.org', 0, 0, NULL, '{created}'),
+             (4, 'notice', 7, '@c:example.org', 1, 0, NULL, '{created}'),
+             (5, 'summary', {plenum}, '{HOUSE}', 0, 0, NULL, '{created}');"
+    ))
+    .unwrap();
+    (plenum, created.to_owned())
+}
+
+#[tokio::test]
+async fn the_old_outbox_is_taken_over_each_open_message_sent_once_with_its_transaction_id() {
+    let s = Setup::new().await;
+    let path = s.dir.path().join("kummerkasten.sqlite");
+    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    let (plenum, created) = old_database(&path).await;
+    let old_txn = |id: i64| format!("kk-out-{id}-{}", created.replace([':', '-'], ""));
+    let db = s.db().await;
+    let rows = |db: &Db| {
+        let db = db.clone();
+        async move {
+            db.run(|c| {
+                Ok(c.prepare(
+                    "SELECT dedup_key, room_id, txn_id, state, attempts, grp FROM mxbot_outbox
+                     ORDER BY id",
+                )?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let taken = rows(&db).await;
+    let summary = format!("kk:summary:{plenum}:{HOUSE}");
+    assert_eq!(
+        taken,
+        [
+            (
+                "kk:notice:7:@a:example.org".into(),
+                "!chat-a:example.org".into(),
+                old_txn(2),
+                "pending".into(),
+                2,
+                "notice:7".into()
+            ),
+            (
+                "kk:notice:7:@c:example.org".into(),
+                "!chat-c:example.org".into(),
+                old_txn(4),
+                "sent".into(),
+                0,
+                "notice:7".into()
+            ),
+            (
+                summary.clone(),
+                HOUSE.into(),
+                old_txn(5),
+                "pending".into(),
+                0,
+                format!("summary:{plenum}")
+            ),
+        ],
+        "the one without a chat is not taken"
+    );
+    assert_eq!(
+        waiting(&db).await,
+        (3, 0),
+        "the batch and the two open ones"
+    );
+    drop(db);
+    // a second start: nothing again; the old table stays
+    let db = s.db().await;
+    assert_eq!(rows(&db).await, taken);
+    let old: i64 = db
+        .run(|c| Ok(c.query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(old, 5);
+
+    let kk = s.kk(db.clone()).await;
+    restart(&kk).await;
+    round(&kk).await;
+    let messages = s.sends.messages();
+    assert_eq!(
+        messages[0].1,
+        old_txn(5),
+        "the summary, with its transaction ID"
+    );
+    assert!(messages[0].2["body"]
+        .as_str()
+        .unwrap()
+        .contains("feedback submissions"));
+    assert!(
+        messages[1].2["body"]
+            .as_str()
+            .unwrap()
+            .contains("Plenum update"),
+        "then the batch decided now"
+    );
+    assert!(
+        messages
+            .iter()
+            .all(|(_, txn, _)| *txn != old_txn(2) && *txn != old_txn(4)),
+        "nothing into the chats: one waits for its room, one was sent"
+    );
+    // the summary's batch is done and forgotten; nothing goes twice, also after a start
+    assert!(rows(&db).await.iter().all(|r| r.0 != summary));
+    let count = s.sends.messages().len();
+    drop(kk);
+    drop(db);
+    let db = s.db().await;
+    let kk = s.kk(db.clone()).await;
+    restart(&kk).await;
+    due_now(&db).await;
+    round(&kk).await;
+    assert_eq!(s.sends.messages().len(), count);
 }
