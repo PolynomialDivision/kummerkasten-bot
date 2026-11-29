@@ -246,6 +246,15 @@ async fn inbound(bot: &Bot, kk: &dm::Kk) -> Result<InboundBuilder> {
     Ok(bot
         .inbound()
         .require_encryption()
+        // In a resident's chat only what is encrypted counts, whatever the store knows of
+        // the chat: a message in the clear could have been made up by the server.
+        .require_encryption_in(Rooms::check({
+            let kk = kk.clone();
+            move |event: Event| {
+                let kk = kk.clone();
+                async move { kk.is_chat(&event.room).await }
+            }
+        }))
         .keep_handled(KEEP_HANDLED)
         .keep_ids_only()
         .handled_before_at(handled)

@@ -654,3 +654,35 @@ async fn a_resident_from_another_server_is_greeted_also_after_a_restart_meanwhil
         "20 s after the join, across the restart: {sent:?}"
     );
 }
+
+#[tokio::test]
+async fn a_message_in_the_clear_is_dropped_in_a_chat_the_store_knows_as_unencrypted() {
+    const CAROL: &str = "@carol:example.org";
+    const CAROL_CHAT: &str = "!carol-chat:example.org";
+    let bench = kummerkasten_bot().await;
+    // Carol's chat: private as the server says, but the store has not seen it encrypted
+    bench.server.join(&bench.bot, room(CAROL_CHAT)).await;
+    private_chat(&bench.server, CAROL_CHAT, CAROL).await;
+    in_the_house(&bench.server, CAROL).await;
+    bench
+        .kk
+        .engine
+        .db
+        .run(|c| {
+            store::set_dm(c, CAROL, CAROL_CHAT)?;
+            store::set_joined(c, CAROL)
+        })
+        .await
+        .unwrap();
+    bench.sends().await;
+    bench
+        .deliver(
+            CAROL_CHAT,
+            vec![from(CAROL_CHAT, CAROL)
+                .text_msg("!kk round")
+                .event_id(event_id!("$clear-in-carols-chat"))
+                .into_raw_sync()],
+        )
+        .await;
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+}
