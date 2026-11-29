@@ -38,6 +38,8 @@ mod catalog;
 mod checkins;
 mod config;
 mod db;
+#[cfg(test)]
+mod delivery_tests;
 mod dm;
 mod engine;
 mod flow;

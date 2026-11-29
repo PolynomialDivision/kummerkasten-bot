@@ -219,7 +219,7 @@ async fn checkin_clock(kk: &Kk) {
 
 /// 📤 The outbox: decide who gets each new batch (against who is there
 /// now), then send what is due, each with its own transaction ID.
-async fn outbox_clock(kk: &Kk) {
+pub(crate) async fn outbox_clock(kk: &Kk) {
     let batches = match kk.engine.db.run(|c| outbox::batches(c)).await {
         Ok(batches) => batches,
         Err(error) => {
