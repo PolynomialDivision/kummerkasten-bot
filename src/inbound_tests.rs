@@ -1181,3 +1181,79 @@ async fn her_screen_shown_again_unchanged_is_no_edit() {
     assert_eq!(bench.lines_in_her_chat().await, Vec::<String>::new());
     assert_eq!(bench.screen().await.0, screen);
 }
+
+// ── Private chats through the register ──────────────────────────────────────
+
+/// The requests the server got to `part` with `verb`.
+async fn asked(bench: &Bench, verb: &str, part: &str) -> usize {
+    bench
+        .server
+        .requests_to(part)
+        .await
+        .iter()
+        .filter(|r| r.method.as_str() == verb)
+        .count()
+}
+
+/// The chats as the image before the update left them (`residents`: her chat, joined; the
+/// far resident's, invited): written into, none opened, nobody greeted again, none left.
+#[tokio::test]
+async fn the_chats_from_before_the_update_are_written_into_none_is_opened_or_left() {
+    let bench = kummerkasten_bot().await;
+    let rows = bench
+        .kk
+        .engine
+        .db
+        .run(|c| {
+            let mut stmt =
+                c.prepare("SELECT mxid, dm_room_id, dm_joined FROM residents ORDER BY mxid")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<(String, String, bool)>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (ALICE.to_owned(), CHAT.to_owned(), true),
+            (FAR.to_owned(), FAR_CHAT.to_owned(), false)
+        ]
+    );
+    // `!kummerkasten`: her menu in her chat, as before
+    bench
+        .deliver(
+            HOUSE,
+            vec![from(HOUSE, ALICE)
+                .text_msg("!kummerkasten")
+                .event_id(event_id!("$open-again"))
+                .into_raw_sync()],
+        )
+        .await;
+    let sent = bench.sends().await;
+    assert!(
+        sent.contains(&"house react 📬 on $open-again".to_owned()),
+        "{sent:?}"
+    );
+    assert!(count(&sent, "chat m.room.encrypted") > 0, "{sent:?}");
+    // a change of her name in her chat greets nobody
+    bench
+        .deliver(
+            CHAT,
+            vec![from(CHAT, ALICE)
+                .member(user(ALICE))
+                .previous(
+                    mxbot_common::matrix_sdk::ruma::events::room::member::MembershipState::Join,
+                )
+                .display_name("Alice B.")
+                .event_id(event_id!("$renamed"))
+                .into_raw_sync()],
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+    assert_eq!(asked(&bench, "POST", "/createRoom").await, 0);
+    assert_eq!(asked(&bench, "POST", "/invite").await, 0);
+    assert_eq!(asked(&bench, "POST", "/leave").await, 0);
+}
