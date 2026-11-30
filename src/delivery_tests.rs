@@ -416,6 +416,44 @@ async fn a_message_that_waits_holds_the_ones_after_it_in_its_room() {
     assert!(after[1].contains("Plenum update"));
 }
 
+/// An update amends the summary posted before it in the same room: edited in place, a quiet
+/// notice, the new text in it.
+#[tokio::test]
+async fn an_update_amends_the_summary_in_place() {
+    let s = Setup::new().await;
+    let db = s.db().await;
+    let plenum = next_plenum(&db).await;
+    queue_summary(&db, plenum).await;
+    let kk = s.kk(db.clone()).await;
+    round(&kk).await;
+    let summary = s.sends.messages();
+    assert_eq!(summary.len(), 1, "{summary:#?}");
+    let summary_event = format!("$ev-{}", summary[0].1);
+    queue_moved(&db, plenum).await;
+    round(&kk).await;
+    let after = s.sends.messages()[1..].to_vec();
+    assert_eq!(
+        after.len(),
+        2,
+        "the update and the summary's edit: {after:#?}"
+    );
+    assert!(after[0].2["body"]
+        .as_str()
+        .unwrap()
+        .contains("Plenum update"));
+    let edit = &after[1].2;
+    assert_eq!(edit["m.relates_to"]["rel_type"], "m.replace");
+    assert_eq!(edit["m.relates_to"]["event_id"], summary_event.as_str());
+    assert_eq!(edit["m.new_content"]["msgtype"], "m.notice");
+    assert_eq!(edit["m.mentions"], json!({}));
+    assert_eq!(edit["m.new_content"]["m.mentions"], json!({}));
+    let amended = edit["m.new_content"]["body"].as_str().unwrap();
+    assert_ne!(amended, summary[0].2["body"].as_str().unwrap());
+    // nothing more on the next round
+    round(&kk).await;
+    assert_eq!(s.sends.messages().len(), 3);
+}
+
 // ── The old outbox's rows, taken over ──────────────────────────────────────
 
 /// A database as the image before the shared outbox left it (its migrations 1 to 9, as they
