@@ -188,6 +188,7 @@ async fn main() -> Result<()> {
         .survey_only(survey);
     let wake = Arc::new(Notify::new());
     let screens = dm::screens(&bot.client, &engine, &wake);
+    let chats = dm::chats(&bot.client, bot.privacy(), &engine.db);
     let kk = dm::Kk {
         client: bot.client.clone(),
         bot: bot.user_id.clone(),
@@ -201,6 +202,7 @@ async fn main() -> Result<()> {
         managed_rooms: config.kummerkasten.rooms.clone().map(Arc::new),
         calendar: Arc::new(std::sync::Mutex::new(calendar_status)),
         screens,
+        chats,
     };
 
     inbound(&bot, &kk).await?.start().await?;
@@ -308,9 +310,9 @@ async fn inbound(bot: &Bot, kk: &dm::Kk) -> Result<InboundBuilder> {
                 async move {
                     let (room, sender, tap) = (&event.room, &event.sender, &event.event_id);
                     if kk.is_chat(room).await {
-                        dm::on_reaction(&kk, room, sender, tap, &reaction).await;
+                        dm::on_reaction(&kk, room, sender, tap, &reaction).await
                     } else {
-                        dm::on_entry_reaction(&kk, room, sender, tap, &reaction).await;
+                        dm::on_entry_reaction(&kk, room, sender, tap, &reaction).await
                     }
                 }
             }
@@ -329,7 +331,7 @@ async fn inbound(bot: &Bot, kk: &dm::Kk) -> Result<InboundBuilder> {
                         // the chat's other events go on meanwhile.
                         return Outcome::RetryIn(dm::FEDERATED_JOIN_GRACE);
                     } else {
-                        dm::on_member(&kk, &event.room, &member).await;
+                        return dm::on_member(&kk, &event.room, &member).await;
                     }
                     Outcome::Done
                 }
@@ -339,13 +341,13 @@ async fn inbound(bot: &Bot, kk: &dm::Kk) -> Result<InboundBuilder> {
 
 /// A message: an admin's command or upload from their verified chat, a resident's message in
 /// their chat, `!kummerkasten` in an authorized room.
-async fn on_message(kk: &dm::Kk, event: &Event, said: &Said) {
+async fn on_message(kk: &dm::Kk, event: &Event, said: &Said) -> Outcome {
     let room = &event.room;
     // A survey file an admin uploads in their chat with the bot.
     if let (true, MessageType::File(file)) = (event.console, said.msgtype()) {
         let reply = admin_checkins::upload(kk, &event.sender, file).await;
         answer_admin(kk, room, &event.event_id, &reply).await;
-        return;
+        return Outcome::Done;
     }
     let body = match said.msgtype() {
         MessageType::Text(text) => text.body.trim().to_owned(),
@@ -358,10 +360,11 @@ async fn on_message(kk: &dm::Kk, event: &Event, said: &Said) {
                 None => admin::run(kk, &event.sender, &body).await,
             };
             answer_admin(kk, room, &event.event_id, &reply).await;
+            Outcome::Done
         }
         // What the console let through from an admin's chat that is no admin command counts
         // only where anyone's would.
-        Route::Normal if event.console && !kk.takes(room).await => {}
+        Route::Normal if event.console && !kk.takes(room).await => Outcome::Done,
         Route::Normal => {
             if kk.is_chat(room).await {
                 if is_admin_command(&body) {
@@ -378,11 +381,11 @@ async fn on_message(kk: &dm::Kk, event: &Event, said: &Said) {
                     {
                         dm::track(kk, room, &answer, true).await;
                     }
-                    return;
+                    return Outcome::Done;
                 }
-                dm::on_message(kk, room, &event.sender, &event.event_id, said).await;
+                dm::on_message(kk, room, &event.sender, &event.event_id, said).await
             } else {
-                dm::on_room_message(kk, room, &event.sender, &event.event_id, said).await;
+                dm::on_room_message(kk, room, &event.sender, &event.event_id, said).await
             }
         }
     }

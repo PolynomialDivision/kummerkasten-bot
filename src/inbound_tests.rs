@@ -221,6 +221,7 @@ async fn bench(her_chat_encrypted: bool) -> Bench {
         client: bot.client.clone(),
         bot: bot.user_id.clone(),
         screens: dm::screens(&bot.client, &engine, &wake),
+        chats: dm::chats(&bot.client, bot.privacy(), &engine.db),
         engine,
         settings,
         rooms: DynamicRooms::new([room(HOUSE).to_owned()]),
@@ -1255,5 +1256,228 @@ async fn the_chats_from_before_the_update_are_written_into_none_is_opened_or_lef
     assert_eq!(bench.sends().await, Vec::<String>::new());
     assert_eq!(asked(&bench, "POST", "/createRoom").await, 0);
     assert_eq!(asked(&bench, "POST", "/invite").await, 0);
+    assert_eq!(asked(&bench, "POST", "/leave").await, 0);
+}
+/// The server's `/state` of her chat, failing (502, as many times as asked) while `down` says
+/// so, else as [`private_chat`] says.
+#[derive(Clone, Default)]
+struct Down(Arc<std::sync::atomic::AtomicBool>);
+
+impl Down {
+    fn set(&self, down: bool) {
+        self.0.store(down, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl wiremock::Respond for Down {
+    fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return wiremock::ResponseTemplate::new(502);
+        }
+        let member = |who: &str| {
+            json!({"type": "m.room.member", "state_key": who, "sender": who,
+                   "content": {"membership": "join"}, "event_id": format!("$m-{who}"),
+                   "origin_server_ts": 0})
+        };
+        wiremock::ResponseTemplate::new(200).set_body_json(json!([
+            member(BOT_USER),
+            member(ALICE),
+            {"type": "m.room.encryption", "state_key": "", "sender": BOT_USER,
+             "content": {"algorithm": "m.megolm.v1.aes-sha2"}, "event_id": "$enc",
+             "origin_server_ts": 0},
+        ]))
+    }
+}
+
+/// From now on the server cannot say what her chat's state is, until [`Down::set`] says
+/// otherwise; what the bot held about it is forgotten (it asks).
+async fn her_chat_state_down(bench: &Bench) -> Down {
+    let down = Down::default();
+    down.set(true);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/_matrix/client/v3/rooms/{CHAT}/state"
+        )))
+        .respond_with(down.clone())
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    bench.bot.privacy().forget(room(CHAT));
+    down
+}
+
+/// The server gives `event` out again when asked (a retry fetches it).
+async fn serves(bench: &Bench, event: &Raw<AnySyncTimelineEvent>) {
+    let body: serde_json::Value = serde_json::from_str(event.json().get()).unwrap();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/rooms/[^/]+/event/[^/]+$"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+        .mount(bench.server.server().server())
+        .await;
+}
+
+/// What the bot sent within a few seconds, waiting for `n` lines that say `what`.
+async fn sent_until(bench: &Bench, what: &str, n: usize) -> Vec<String> {
+    let mut sent = Vec::new();
+    for _ in 0..100 {
+        sent.extend(bench.sends().await);
+        if count(&sent, what) >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sent
+}
+
+/// Her tap while the server cannot say whether her chat is private: not dropped (before: gone,
+/// her screen stayed as it was), it counts once the server can.
+#[tokio::test]
+async fn her_tap_while_the_server_cannot_say_whether_her_chat_is_private_counts_later() {
+    let bench = kummerkasten_bot_reading_her_chat().await;
+    let (screen, _) = bench.screen().await;
+    let down = her_chat_state_down(&bench).await;
+    let tap = from(CHAT, ALICE)
+        .reaction(id(&screen), "🔐")
+        .event_id(event_id!("$tap-unsure"))
+        .into_raw_sync();
+    serves(&bench, &tap).await;
+    bench.deliver(CHAT, vec![tap]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        bench.lines_in_her_chat().await,
+        Vec::<String>::new(),
+        "not yet"
+    );
+    down.set(false);
+    pass(31).await;
+    let mut lines = Vec::new();
+    for _ in 0..100 {
+        lines.extend(bench.lines_in_her_chat().await);
+        if lines.iter().any(|l| l == "redact $tap-unsure") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        lines[0].starts_with(&format!("edit {screen} ")),
+        "her screen moved on: {lines:?}"
+    );
+    assert_eq!(asked(&bench, "POST", "/leave").await, 0);
+}
+
+/// `!kummerkasten` while the server cannot say whether her chat is private: no second chat
+/// (before: a new one), her chat comes up once the server can.
+#[tokio::test]
+async fn opening_her_chat_while_the_server_cannot_say_whether_it_is_private_opens_no_second() {
+    let bench = kummerkasten_bot().await;
+    let down = her_chat_state_down(&bench).await;
+    let open = from(HOUSE, ALICE)
+        .text_msg("!kummerkasten")
+        .event_id(event_id!("$open-unsure"))
+        .into_raw_sync();
+    serves(&bench, &open).await;
+    bench.deliver(HOUSE, vec![open]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        asked(&bench, "POST", "/createRoom").await,
+        0,
+        "no second chat"
+    );
+    assert_eq!(bench.sends().await, Vec::<String>::new(), "not yet");
+    down.set(false);
+    pass(31).await;
+    let sent = sent_until(&bench, "house react 📬", 1).await;
+    assert!(
+        sent.contains(&"house react 📬 on $open-unsure".to_owned()),
+        "{sent:?}"
+    );
+    assert!(count(&sent, "chat m.room.encrypted") > 0, "{sent:?}");
+    assert_eq!(asked(&bench, "POST", "/createRoom").await, 0);
+}
+
+/// A check-in notice while the server cannot say whether her chat is private: tried again
+/// later (before: counted as not needed, and never sent).
+#[tokio::test]
+async fn a_checkin_notice_while_the_server_cannot_say_whether_her_chat_is_private_waits() {
+    let bench = kummerkasten_bot().await;
+    let run = bench
+        .kk
+        .engine
+        .db
+        .run(|c| {
+            let plan = crate::checkins::plan(
+                c,
+                "cleaning",
+                &crate::checkins::StartOptions::default(),
+                Utc::now(),
+                chrono::Duration::hours(24),
+            )?;
+            crate::checkins::start(c, &plan, ADMIN, Utc::now())
+        })
+        .await
+        .unwrap();
+    let down = her_chat_state_down(&bench).await;
+    let who = crate::engine::Who {
+        mxid: ALICE.to_owned(),
+        rooms: vec![HOUSE.to_owned()],
+    };
+    let her_chat = bench.bot.client.get_room(room(CHAT)).unwrap();
+    let txn = mxbot_common::matrix_sdk::ruma::OwnedTransactionId::from("notice-txn");
+    let tell = || {
+        dm::tell_txn(
+            &bench.kk,
+            &her_chat,
+            &who,
+            run,
+            crate::engine::CheckinText::Notice,
+            &txn,
+        )
+    };
+    assert_eq!(tell().await, dm::Told::Failed);
+    down.set(false);
+    assert_eq!(tell().await, dm::Told::Sent);
+}
+
+/// The far resident joins a chat the server shows someone else in: no introduction, no menu
+/// there (before: both), and the chat is not taken as joined.
+#[tokio::test]
+async fn a_resident_joining_a_chat_that_is_not_private_is_not_greeted_there() {
+    let bench = kummerkasten_bot().await;
+    let member = |who: &str| {
+        json!({"type": "m.room.member", "state_key": who, "sender": who,
+               "content": {"membership": "join"}, "event_id": format!("$m-{who}"),
+               "origin_server_ts": 0})
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/_matrix/client/v3/rooms/{FAR_CHAT}/state"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+            member(BOT_USER),
+            member(FAR),
+            member("@mallory:example.org"),
+            {"type": "m.room.encryption", "state_key": "", "sender": BOT_USER,
+             "content": {"algorithm": "m.megolm.v1.aes-sha2"}, "event_id": "$enc",
+             "origin_server_ts": 0},
+        ])))
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    let join = far_join(&bench).await;
+    bench.deliver(FAR_CHAT, vec![join]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pass(22).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(count(&bench.sends().await, "far-chat"), 0);
+    let joined = bench
+        .kk
+        .engine
+        .db
+        .run(|c| store::resident_by_mxid(c, FAR))
+        .await
+        .unwrap()
+        .unwrap()
+        .dm_joined;
+    assert!(!joined);
     assert_eq!(asked(&bench, "POST", "/leave").await, 0);
 }

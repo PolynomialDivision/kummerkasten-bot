@@ -145,6 +145,11 @@ impl Setup {
             client: self.client.clone(),
             bot: user_id!("@kk:example.org").to_owned(),
             screens: dm::screens(&self.client, &engine, &wake),
+            chats: dm::chats(
+                &self.client,
+                mxbot_common::private::Verdicts::new(),
+                &engine.db,
+            ),
             engine,
             settings,
             rooms: DynamicRooms::new([RoomId::parse(HOUSE).unwrap()]),

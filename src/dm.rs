@@ -1,25 +1,29 @@
 //! Residents' private chats on the Matrix side: opening them, sending what
 //! the engine says (and tracking every event for redaction), and turning
-//! messages and taps into engine input: each only after checking, fresh
-//! from the server, that the chat is still just the bot and that resident,
-//! encrypted, and that they are still in an authorized room.
+//! messages and taps into engine input: each only after checking that the
+//! chat is still just the bot and that resident, encrypted (mxbot-common's
+//! register and its one verdict: asked of the server, held while the synced
+//! state agrees), and, fresh from the server, that they are still in an
+//! authorized room. When the server cannot say whether a chat is private, a
+//! message or tap is handed over again later, nothing is opened instead and
+//! no chat is left for it.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mxbot_common::{
-    dispatch::{Member, Reaction, Said},
+    dispatch::{Member, Outcome, Reaction, Said},
     live::{self, Live, Purpose, Show, View},
     matrix_sdk::{
         ruma::{
             events::{room::member::MembershipState, room::message::MessageType},
-            EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, TransactionId,
-            UserId,
+            EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UserId,
         },
         Client, Room, RoomState,
     },
     outbox::{memory::MemoryStore, Outbox, Policy},
+    private::{self, Chats, Joined, Privacy},
     reaction::{self, Buttons},
     rooms::DynamicRooms,
     send::{self, Occurrence, SendKey},
@@ -37,14 +41,6 @@ use crate::{
     reconcile::{self, Failure, Homeserver},
     screens, store,
 };
-
-/// Room-version policy for new chats: the versions this implementation
-/// explicitly supports, in our order of preference (a deliberate list, not
-/// a sort: room version IDs are opaque). A new chat gets the first one the
-/// homeserver lists as *stable*; when none matches, the server's default.
-/// Supporting a newer version means testing it and putting it in front.
-pub const PREFERRED_SUPPORTED_ROOM_VERSIONS: [RoomVersionId; 3] =
-    mxbot_common::private::PREFERRED_ROOM_VERSIONS;
 
 /// The 📮 on entry messages (and 📈 / 💡 under a plenum summary).
 pub const ENTRY: &str = "📮";
@@ -79,6 +75,66 @@ pub struct Kk {
     pub calendar: Arc<std::sync::Mutex<crate::calendar::Status>>,
     /// The residents' screens ([`screens`]).
     pub screens: Screens,
+    /// The residents' chats: mxbot-common's register over `residents` ([`chats`]).
+    pub chats: Chats<Residents>,
+}
+
+/// The residents' chats as the bot keeps them, in `residents` (`dm_room_id`, `dm_joined`):
+/// the register's book. Nothing else is kept for it.
+#[derive(Clone)]
+pub struct Residents(pub crate::db::Db);
+
+impl private::Book for Residents {
+    async fn chat_of(&self, user: &UserId) -> Result<Option<private::Kept>> {
+        let mxid = user.to_string();
+        let resident = self
+            .0
+            .run(move |c| store::resident_by_mxid(c, &mxid))
+            .await?;
+        Ok(resident.and_then(|r| {
+            Some(private::Kept {
+                room: OwnedRoomId::try_from(r.dm_room_id?).ok()?,
+                joined: Some(r.dm_joined),
+            })
+        }))
+    }
+
+    async fn owner_of(&self, room: &RoomId) -> Result<Option<OwnedUserId>> {
+        let room_id = room.to_string();
+        let resident = self
+            .0
+            .run(move |c| store::resident_by_room(c, &room_id))
+            .await?;
+        Ok(resident.and_then(|r| OwnedUserId::try_from(r.mxid).ok()))
+    }
+
+    async fn keep(&self, user: &UserId, room: &RoomId) -> Result<()> {
+        let (mxid, room_id) = (user.to_string(), room.to_string());
+        self.0.run(move |c| store::set_dm(c, &mxid, &room_id)).await
+    }
+
+    /// Greeted once: when `dm_joined` turns on.
+    async fn joined(&self, user: &UserId, room: &RoomId) -> Result<bool> {
+        let (mxid, room_id) = (user.to_string(), room.to_string());
+        self.0
+            .run(move |c| {
+                let Some(resident) = store::resident_by_mxid(c, &mxid)? else {
+                    return Ok(false);
+                };
+                if resident.dm_joined || resident.dm_room_id.as_deref() != Some(room_id.as_str()) {
+                    return Ok(false);
+                }
+                store::set_joined(c, &mxid)?;
+                Ok(true)
+            })
+            .await
+    }
+}
+
+/// The register of the residents' chats, judged by the bot's one verdict (`privacy`:
+/// [`mxbot_common::Bot::privacy`]).
+pub fn chats(client: &Client, privacy: private::Verdicts, db: &crate::db::Db) -> Chats<Residents> {
+    Chats::new(client.clone(), privacy, Residents(db.clone()))
 }
 
 pub type PendingStarts =
@@ -131,9 +187,10 @@ impl Kk {
         }))
     }
 
-    /// The chat is still exactly the bot and `user`, joined and encrypted.
-    pub async fn chat_is_private(&self, room: &Room, user: &UserId) -> bool {
-        mxbot_common::private::is_private_dm(&self.client, room.room_id(), user).await
+    /// Whether the chat is still exactly the bot and `user`, joined and encrypted (the bot's
+    /// one verdict), or the server could not say.
+    pub async fn chat_privacy(&self, room: &Room, user: &UserId) -> Privacy {
+        self.chats.check(room, user).await
     }
 
     async fn resident_of(&self, room: &Room) -> Option<store::Resident> {
@@ -607,7 +664,8 @@ pub async fn resume_screens(kk: &Kk) {
         let Some(who) = kk.who(&user).await else {
             continue;
         };
-        if !kk.chat_is_private(&room, &user).await {
+        // not private, or the server could not say: their next tap or the next start
+        if !kk.chat_privacy(&room, &user).await.is_private() {
             continue;
         }
         match kk
@@ -670,26 +728,29 @@ pub async fn on_message(
     sender: &UserId,
     event_id: &OwnedEventId,
     said: &Said,
-) {
+) -> Outcome {
     let MessageType::Text(text) = said.msgtype() else {
-        return;
+        return Outcome::Done;
     };
     let Some(resident) = kk.resident_of(room).await else {
-        return;
+        return Outcome::Done;
     };
     if resident.mxid != sender.as_str() {
-        return;
+        return Outcome::Done;
     }
     let _op = kk.ops.read().await;
     let event_id = event_id.to_string();
-    if !kk.chat_is_private(room, sender).await {
-        return;
+    match kk.chat_privacy(room, sender).await {
+        Privacy::Private => {}
+        Privacy::NotPrivate(_) => return Outcome::Done,
+        // asked again in a while: not lost
+        Privacy::Unknown => return Outcome::RetryIn(private::ASK_AGAIN),
     }
     let who = match kk.who_checked(sender).await {
         Ok(Some(who)) => who,
         Ok(None) => {
             lock(kk, room, &resident.mxid).await;
-            return;
+            return Outcome::Done;
         }
         Err(_) => {
             // Their message is kept as a chat event (cleared with the rest).
@@ -700,7 +761,7 @@ pub async fn on_message(
                 .run(move |c| store::record_event(c, &room_id, &id, true))
                 .await;
             deliver(kk, room, &resident.mxid, vec![Msg::note(UNSURE)]).await;
-            return;
+            return Outcome::Done;
         }
     };
     {
@@ -758,6 +819,7 @@ pub async fn on_message(
         }
     }
     kk.wake.notify_one();
+    Outcome::Done
 }
 
 /// A tap in a resident's chat: counted only on their live screen (or 📊 on
@@ -781,12 +843,12 @@ pub async fn on_reaction(
     sender: &UserId,
     tap: &OwnedEventId,
     reaction: &Reaction,
-) {
+) -> Outcome {
     let Some(resident) = kk.resident_of(room).await else {
-        return;
+        return Outcome::Done;
     };
     if resident.mxid != sender.as_str() {
-        return;
+        return Outcome::Done;
     }
     let _op = kk.ops.read().await;
     let target = reaction.target.to_string();
@@ -810,21 +872,23 @@ pub async fn on_reaction(
             .flatten()
     };
     if !on_screen && checkin.is_none() {
-        return;
+        return Outcome::Done;
     }
-    if !kk.chat_is_private(room, sender).await {
-        return;
+    match kk.chat_privacy(room, sender).await {
+        Privacy::Private => {}
+        Privacy::NotPrivate(_) => return Outcome::Done,
+        Privacy::Unknown => return Outcome::RetryIn(private::ASK_AGAIN),
     }
     let who = match kk.who_checked(sender).await {
         Ok(Some(who)) => who,
         Ok(None) => {
             lock(kk, room, &resident.mxid).await;
-            return;
+            return Outcome::Done;
         }
         Err(_) => {
             deliver(kk, room, &resident.mxid, vec![Msg::note(UNSURE)]).await;
             consume(room, tap).await;
-            return;
+            return Outcome::Done;
         }
     };
     let ttl = kk.settings.get().session_ttl();
@@ -860,6 +924,7 @@ pub async fn on_reaction(
         consume(room, tap).await;
     }
     kk.wake.notify_one();
+    Outcome::Done
 }
 
 /// How long the bot waits after someone from another homeserver accepted
@@ -940,35 +1005,44 @@ pub async fn remind_now(kk: &Kk, run_id: i64) -> Result<(usize, usize, usize)> {
     Ok((sent, not_needed, failed))
 }
 
-/// Someone joined or left a resident's chat.
-pub async fn on_member(kk: &Kk, room: &Room, member: &Member) {
+/// Someone joined or left a resident's chat. Greeted once, when they first joined their chat
+/// and it is private (the register: `dm_joined`); asked again later when the server could not
+/// say whether it is.
+pub async fn on_member(kk: &Kk, room: &Room, member: &Member) -> Outcome {
     let Some(resident) = kk.resident_of(room).await else {
-        return;
+        return Outcome::Done;
     };
     if member.user.as_str() != resident.mxid {
-        return;
+        return Outcome::Done;
     }
     let _op = kk.ops.read().await;
     let mxid = resident.mxid.clone();
     match member.membership {
         MembershipState::Join if !resident.dm_joined => {
-            let m = mxid.clone();
-            let _ = kk.engine.db.run(move |c| store::set_joined(c, &m)).await;
+            match kk.chats.joined(room, member).await {
+                Ok(Joined::Greet) => {}
+                Ok(Joined::Unsure) => return Outcome::RetryIn(private::ASK_AGAIN),
+                Ok(Joined::Nothing) => return Outcome::Done,
+                Err(error) => {
+                    tracing::error!(%error, "Could not note a joined chat");
+                    return Outcome::Done;
+                }
+            }
             let who = match kk.who_checked(&member.user).await {
                 Ok(Some(who)) => who,
                 Ok(None) => {
                     lock(kk, room, &mxid).await;
-                    return;
+                    return Outcome::Done;
                 }
                 // The server couldn't say: nothing now, their next tap or
                 // message (or the next notice) tries again.
-                Err(_) => return,
+                Err(_) => return Outcome::Done,
             };
             if kk.engine.is_survey() {
                 // No introduction, no menu: the check-in waiting for them.
                 join_survey(kk, room, &who).await;
                 tracing::info!("A resident opened their Kummerkasten chat");
-                return;
+                return Outcome::Done;
             }
             deliver(kk, room, &mxid, vec![Msg::receipt(screens::intro())]).await;
             if let Ok(menu) = kk
@@ -1009,6 +1083,7 @@ pub async fn on_member(kk: &Kk, room: &Room, member: &Member) {
         }
         _ => {}
     }
+    Outcome::Done
 }
 
 /// Where to open a chat: the menu, or 📈 / 💡.
@@ -1034,6 +1109,9 @@ pub enum Opened {
     Locked,
     /// Survey-only mode: no check-in waiting for them, so no chat to open.
     Nothing,
+    /// The server could not say whether their chat is private: nothing done (no second chat),
+    /// ask again later.
+    Unsure,
 }
 
 /// Open (or bring up) `user`'s Kummerkasten chat.
@@ -1050,57 +1128,32 @@ pub async fn open_chat_at(kk: &Kk, user: &UserId, at: Option<MenuItem>) -> Resul
         return Ok(Opened::Nothing);
     }
     let mxid = user.to_string();
-    let resident = {
-        let m = mxid.clone();
-        kk.engine
-            .db
-            .run(move |c| store::resident_by_mxid(c, &m))
-            .await?
-    };
-    if let Some(resident) = resident {
-        let room = resident
-            .dm_room_id
-            .as_deref()
-            .and_then(|id| OwnedRoomId::try_from(id).ok())
-            .and_then(|id| kk.client.get_room(&id))
-            .filter(|r| r.state() == RoomState::Joined);
-        if let Some(room) = room {
-            if resident.dm_joined && kk.chat_is_private(&room, user).await {
-                let _op = kk.ops.write().await;
-                let menu = match at {
-                    Some(item) => {
-                        kk.engine
-                            .open_at(&who, room.room_id().as_str(), item, Utc::now())
-                            .await?
-                    }
-                    None => {
-                        kk.engine
-                            .fresh_menu(&who, room.room_id().as_str(), Utc::now())
-                            .await?
-                    }
-                };
-                deliver(kk, &room, &mxid, menu).await;
-                kk.wake.notify_one();
-                return Ok(Opened::Existing);
-            }
-            if !resident.dm_joined && room.invite_user_by_id(user).await.is_ok() {
-                return Ok(Opened::Invited);
-            }
+    match kk.chats.open(user).await? {
+        private::Opened::Existing(room) => {
+            let _op = kk.ops.write().await;
+            let menu = match at {
+                Some(item) => {
+                    kk.engine
+                        .open_at(&who, room.room_id().as_str(), item, Utc::now())
+                        .await?
+                }
+                None => {
+                    kk.engine
+                        .fresh_menu(&who, room.room_id().as_str(), Utc::now())
+                        .await?
+                }
+            };
+            deliver(kk, &room, &mxid, menu).await;
+            kk.wake.notify_one();
+            Ok(Opened::Existing)
         }
+        private::Opened::Reinvited(_) => Ok(Opened::Invited),
+        private::Opened::Created(_) => {
+            tracing::info!("Opened a Kummerkasten chat");
+            Ok(Opened::Invited)
+        }
+        private::Opened::Unsure => Ok(Opened::Unsure),
     }
-    let room = mxbot_common::private::create_private_dm(
-        &kk.client,
-        user,
-        &PREFERRED_SUPPORTED_ROOM_VERSIONS,
-    )
-    .await?;
-    let room_id = room.room_id().to_string();
-    kk.engine
-        .db
-        .run(move |c| store::set_dm(c, &mxid, &room_id))
-        .await?;
-    tracing::info!("Opened a Kummerkasten chat");
-    Ok(Opened::Invited)
 }
 
 /// `!kummerkasten` in an authorized room: open their chat, nod with 📬.
@@ -1110,20 +1163,22 @@ pub async fn on_room_message(
     sender: &UserId,
     event_id: &OwnedEventId,
     said: &Said,
-) {
+) -> Outcome {
     let MessageType::Text(text) = said.msgtype() else {
-        return;
+        return Outcome::Done;
     };
     if !text.body.trim().eq_ignore_ascii_case("!kummerkasten") {
-        return;
+        return Outcome::Done;
     }
     match open_chat(kk, sender).await {
         Ok(Opened::Locked | Opened::Nothing) => {}
+        Ok(Opened::Unsure) => return Outcome::RetryIn(private::ASK_AGAIN),
         Ok(_) => {
             let _ = reaction::react(room, event_id, "📬", &SendKey::fresh()).await;
         }
         Err(error) => tracing::warn!(%error, "Could not open a Kummerkasten chat"),
     }
+    Outcome::Done
 }
 
 /// 📮 on an entry message (📈 / 💡 too, under a plenum summary).
@@ -1133,9 +1188,9 @@ pub async fn on_entry_reaction(
     sender: &UserId,
     tap: &OwnedEventId,
     reaction: &Reaction,
-) {
+) -> Outcome {
     let Some(at) = destination(&reaction.key) else {
-        return;
+        return Outcome::Done;
     };
     let (room_id, target) = (room.room_id().to_string(), reaction.target.to_string());
     let is_entry = kk
@@ -1145,12 +1200,15 @@ pub async fn on_entry_reaction(
         .await
         .unwrap_or(false);
     if !is_entry {
-        return;
+        return Outcome::Done;
     }
-    if let Err(error) = open_chat_at(kk, sender, at).await {
-        tracing::warn!(%error, "Could not open a Kummerkasten chat");
+    match open_chat_at(kk, sender, at).await {
+        Ok(Opened::Unsure) => return Outcome::RetryIn(private::ASK_AGAIN),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "Could not open a Kummerkasten chat"),
     }
     consume(room, tap).await;
+    Outcome::Done
 }
 
 /// Post an entry message with its 📮 into an authorized room.
@@ -1296,13 +1354,7 @@ impl Homeserver for Matrix<'_> {
 
     async fn create_chat(&self, user: &str) -> Result<String, Failure> {
         let user = OwnedUserId::try_from(user).map_err(|e| Failure::Failed(e.to_string()))?;
-        match mxbot_common::private::create_private_dm(
-            &self.kk.client,
-            &user,
-            &PREFERRED_SUPPORTED_ROOM_VERSIONS,
-        )
-        .await
-        {
+        match self.kk.chats.create(&user).await {
             Ok(room) => Ok(room.room_id().to_string()),
             Err(error) => {
                 // Rate-limited (or a transient server error): wait and retry.
@@ -1390,10 +1442,14 @@ pub async fn tell_txn(
     let Ok(user) = OwnedUserId::try_from(who.mxid.as_str()) else {
         return Told::NotNeeded;
     };
-    if !kk.engine.should_tell(&run, who, now).await.unwrap_or(false)
-        || !kk.chat_is_private(room, &user).await
-    {
+    if !kk.engine.should_tell(&run, who, now).await.unwrap_or(false) {
         return Told::NotNeeded;
+    }
+    match kk.chat_privacy(room, &user).await {
+        Privacy::Private => {}
+        Privacy::NotPrivate(_) => return Told::NotNeeded,
+        // the outbox tries it again later
+        Privacy::Unknown => return Told::Failed,
     }
     if kk.engine.is_survey() {
         return tell_survey(kk, room, who, run_id, which, txn).await;
@@ -1541,6 +1597,7 @@ mod tests {
     use mxbot_common::matrix_sdk::ruma::api::client::discovery::get_capabilities::v3::{
         RoomVersionStability, RoomVersionsCapability,
     };
+    use mxbot_common::matrix_sdk::ruma::RoomVersionId;
     use mxbot_common::private::choose_room_version;
 
     fn member(user: &str, membership: &str) -> Member {
@@ -1592,7 +1649,8 @@ mod tests {
 
     #[test]
     fn room_versions_follow_our_policy_not_numbers() {
-        let pick = |cap| choose_room_version(&cap, &PREFERRED_SUPPORTED_ROOM_VERSIONS);
+        // new chats (the register's `create`): the fleet's list
+        let pick = |cap| choose_room_version(&cap, &mxbot_common::private::PREFERRED_ROOM_VERSIONS);
         assert_eq!(
             pick(server(&["10", "11", "12"], &[])),
             Some(RoomVersionId::V12)

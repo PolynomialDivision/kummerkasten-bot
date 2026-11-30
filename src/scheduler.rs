@@ -22,6 +22,7 @@ use mxbot_common::{
         Room, RoomState,
     },
     outbox::{Row, Sender, Sent},
+    private::Privacy,
     send::Retry,
     status,
     supervise::Alive,
@@ -721,6 +722,17 @@ async fn post_notices(kk: &Kk) {
     };
     for resident in pending {
         let _op = kk.ops.write().await;
+        let room = resident.dm_room_id.as_deref().and_then(|r| room_of(kk, r));
+        let user = OwnedUserId::try_from(resident.mxid.as_str()).ok();
+        // The server could not say whether the chat is private: the notice waits for the
+        // next tick.
+        let privacy = match (&room, &user) {
+            (Some(room), Some(user)) => Some(kk.chat_privacy(room, user).await),
+            _ => None,
+        };
+        if privacy == Some(Privacy::Unknown) {
+            continue;
+        }
         let m = resident.mxid.clone();
         // Cleared first: a crash below means no notice, never two.
         if let Err(error) = kk.engine.db.run(move |c| store::clear_notice(c, &m)).await {
@@ -728,16 +740,13 @@ async fn post_notices(kk: &Kk) {
             note("Could not clear a notice", &error);
             continue;
         }
-        let Some(room) = resident.dm_room_id.as_deref().and_then(|r| room_of(kk, r)) else {
-            continue;
-        };
-        let Ok(user) = OwnedUserId::try_from(resident.mxid.as_str()) else {
+        let (Some(room), Some(user)) = (room, user) else {
             continue;
         };
         let Some(who) = kk.who(&user).await else {
             continue;
         };
-        if !kk.chat_is_private(&room, &user).await {
+        if privacy != Some(Privacy::Private) {
             continue;
         }
         // Survey-only mode: cleared quietly; a check-in still waiting for
