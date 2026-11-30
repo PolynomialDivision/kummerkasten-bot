@@ -7,9 +7,12 @@
 use std::future::Future;
 
 use anyhow::Result;
-use mxbot_common::matrix_sdk::{
-    ruma::{OwnedRoomId, RoomId, UserId},
-    Client,
+use mxbot_common::{
+    matrix_sdk::{
+        ruma::{OwnedRoomId, RoomId, UserId},
+        Client,
+    },
+    private,
 };
 
 /// Membership as the server sees it (a seam for tests).
@@ -17,9 +20,17 @@ pub trait Membership: Sync {
     fn is_joined(&self, room: &RoomId, user: &UserId) -> impl Future<Output = Result<bool>> + Send;
 }
 
+/// Asked of the homeserver ([`private::membership_now`]): a refusal is a no; only no answer is
+/// an error.
 impl Membership for Client {
-    fn is_joined(&self, room: &RoomId, user: &UserId) -> impl Future<Output = Result<bool>> + Send {
-        mxbot_common::private::is_joined_now(self, room, user)
+    async fn is_joined(&self, room: &RoomId, user: &UserId) -> Result<bool> {
+        match private::membership_now(self, room, user).await {
+            private::Membership::Joined => Ok(true),
+            private::Membership::NotJoined => Ok(false),
+            private::Membership::Unknown => {
+                anyhow::bail!("the server did not answer whether {user} is in {room}")
+            }
+        }
     }
 }
 
@@ -124,5 +135,32 @@ mod tests {
         assert!(!authorized(&server, &rooms, alice).await);
         // ... and the caller can tell it from "not joined".
         assert!(joined_rooms(&server, &rooms, alice).await.is_err());
+    }
+
+    /// Asked of the homeserver: a refusal (403) is a no, only no answer (a 5xx of an overload)
+    /// is "could not say" (before: both "could not say").
+    #[tokio::test]
+    async fn a_refused_membership_question_is_a_no_only_no_answer_is_unsure() {
+        use mxbot_common::testing::{wiremock, MatrixMockServer};
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let answer =
+            |room: &str, status: u16| {
+                wiremock::Mock::given(wiremock::matchers::method("GET"))
+                    .and(wiremock::matchers::path_regex(format!(
+                        r"/rooms/{room}/state/m\.room\.member/"
+                    )))
+                    .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(
+                        serde_json::json!({"errcode": "M_FORBIDDEN", "error": "no"}),
+                    ))
+            };
+        answer("!refused:x", 403).mount(server.server()).await;
+        answer("!busy:x", 503).mount(server.server()).await;
+        let alice = user_id!("@alice:x");
+        assert!(!client
+            .is_joined(room_id!("!refused:x"), alice)
+            .await
+            .unwrap());
+        assert!(client.is_joined(room_id!("!busy:x"), alice).await.is_err());
     }
 }
