@@ -481,17 +481,27 @@ pub fn add_entry(conn: &Connection, room_id: &str, event_id: &str) -> Result<()>
     Ok(())
 }
 
-/// The bot's messages in `room_id` whose taps it still acts on (event IDs): the live screen of
-/// the resident whose chat it is, and the entry messages of an authorized room.
+/// Entry messages per room whose taps are read back besides the standing one.
+const TRACKED_ENTRIES: i64 = 3;
+
+/// The bot's messages in `room_id` whose taps are read back after a gap (event IDs): the live
+/// screen of the resident whose chat it is, and in an authorized room the standing entry
+/// message and the newest [`TRACKED_ENTRIES`] messages with a 📮. A 📮 that comes live counts
+/// on any of them ([`is_entry`]).
 pub fn tracked_taps(conn: &Connection, room_id: &str) -> Result<Vec<String>> {
+    // `rowid` is the order they were posted in: rows are never deleted, and posting one
+    // again (the outbox) keeps its row
     let mut stmt = conn.prepare(
         "SELECT s.screen_event_id FROM sessions s JOIN residents r ON r.mxid = s.mxid
           WHERE r.dm_room_id = ?1 AND s.room_id = ?1 AND s.screen_event_id IS NOT NULL
-         UNION ALL
-         SELECT event_id FROM entry_messages WHERE room_id = ?1",
+         UNION
+         SELECT event_id FROM posted_entries WHERE room_id = ?1
+         UNION
+         SELECT event_id FROM
+           (SELECT event_id FROM entry_messages WHERE room_id = ?1 ORDER BY rowid DESC LIMIT ?2)",
     )?;
     let ids = stmt
-        .query_map([room_id], |r| r.get(0))?
+        .query_map(params![room_id, TRACKED_ENTRIES], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(ids)
 }
@@ -675,6 +685,30 @@ mod tests {
         mark_entry_posted(&conn, "!h:x", "$2").unwrap();
         assert!(entry_posted(&conn, "!h:x").unwrap());
         assert!(!entry_posted(&conn, "!t:x").unwrap());
+    }
+
+    #[test]
+    fn taps_are_read_back_on_the_standing_entry_and_the_newest_three_entry_messages() {
+        let conn = with_house_calendar(at(2026, 11, 2, 12));
+        // the standing entry message first, then announcements with a 📮, one sent twice
+        add_entry(&conn, "!h:x", "$standing").unwrap();
+        mark_entry_posted(&conn, "!h:x", "$standing").unwrap();
+        for id in ["$a1", "$a2", "$a3", "$a4", "$a5", "$a3"] {
+            add_entry(&conn, "!h:x", id).unwrap();
+        }
+        add_entry(&conn, "!t:x", "$t1").unwrap();
+        let mut tracked = tracked_taps(&conn, "!h:x").unwrap();
+        tracked.sort();
+        assert_eq!(tracked, ["$a3", "$a4", "$a5", "$standing"]);
+        assert_eq!(tracked_taps(&conn, "!t:x").unwrap(), ["$t1"]);
+        // live, a 📮 on any of them still counts
+        assert!(is_entry(&conn, "!h:x", "$a1").unwrap());
+        // a standing entry among the newest three is asked for once
+        add_entry(&conn, "!t:x", "$t2").unwrap();
+        mark_entry_posted(&conn, "!t:x", "$t2").unwrap();
+        let mut tracked = tracked_taps(&conn, "!t:x").unwrap();
+        tracked.sort();
+        assert_eq!(tracked, ["$t1", "$t2"]);
     }
 
     #[test]
