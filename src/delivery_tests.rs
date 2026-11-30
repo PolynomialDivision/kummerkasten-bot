@@ -139,14 +139,17 @@ impl Setup {
         let settings = Settings::load(self.dir.path().join("settings.json"), Tunables::default())
             .await
             .unwrap();
+        let engine = Engine::new(db, Secrets::from_master(&[7; 32]), plenums::tests::zone());
+        let wake = Arc::default();
         Kk {
             client: self.client.clone(),
             bot: user_id!("@kk:example.org").to_owned(),
-            engine: Engine::new(db, Secrets::from_master(&[7; 32]), plenums::tests::zone()),
+            screens: dm::screens(&self.client, &engine, &wake),
+            engine,
             settings,
             rooms: DynamicRooms::new([RoomId::parse(HOUSE).unwrap()]),
             ops: Arc::default(),
-            wake: Arc::default(),
+            wake,
             pending_starts: Arc::default(),
             test_users: None,
             managed_rooms: None,

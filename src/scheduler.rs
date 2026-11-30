@@ -9,20 +9,20 @@
 //! transaction; the shared outbox (`mxbot_common::outbox`) sends them, retrying,
 //! each with its own Matrix transaction ID, so a crash neither loses nor (as a
 //! rule) doubles one.
-//! Redactions that fail are retried with a growing wait, never forgotten
-//! while the message is still there; a chat a resident left is left only
-//! once it is redacted.
+//! What is marked for redaction goes to the same outbox, which redacts it,
+//! retried with a growing wait, never forgotten while the message is still
+//! there; a chat a resident left is left only once it is redacted.
 
 use std::{sync::Mutex, time::Duration};
 
 use chrono::Utc;
 use mxbot_common::{
     matrix_sdk::{
-        ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
+        ruma::{OwnedRoomId, OwnedUserId},
         Room, RoomState,
     },
     outbox::{Row, Sender, Sent},
-    send::{self, Retry, SendKey},
+    send::Retry,
     status,
     supervise::Alive,
 };
@@ -38,8 +38,6 @@ const TICK: Duration = Duration::from_secs(60);
 /// No tick for this long (a round hangs): the container turns unhealthy. A
 /// round may send and redact a lot (a cleared chat), so well above a minute.
 pub const STALLED_AFTER: Duration = Duration::from_secs(15 * 60);
-/// Between two redactions, to stay friendly with the homeserver.
-const REDACT_PAUSE: Duration = Duration::from_millis(250);
 
 pub async fn run(kk: Kk, alive: Alive) {
     alive.expect_every(TICK);
@@ -99,9 +97,9 @@ async fn tick(kk: &Kk) {
         summary_clock(kk).await;
     }
     checkin_clock(kk).await;
-    outbox_clock(kk).await;
     expire_drafts(kk).await;
     redact_marked(kk).await;
+    outbox_clock(kk).await;
     leave_left_chats(kk).await;
     post_notices(kk).await;
     dm::post_missing_entries(kk).await;
@@ -246,6 +244,12 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
         }
     }
     let shared = outbox::outbox(&kk.engine.db);
+    let tried_before = kk
+        .engine
+        .db
+        .run(|c| store::redaction_attempts(c))
+        .await
+        .unwrap_or_default();
     let round = match shared.deliver_with(&kk.client, &KkSender { kk }).await {
         Ok(round) => round,
         Err(error) => {
@@ -272,10 +276,33 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
         groups.extend(row.group.clone());
     }
     for row in &round.failed {
-        // the bot was removed from the room (or the row is broken): not tried again
         let reason = row.last_error.clone().unwrap_or_default();
+        if row.key.starts_with(outbox::REDACTIONS) {
+            // the bot is not in that chat any more: nothing it could redact there
+            tracing::debug!(room = %row.room, "Nothing to redact any more: {reason}");
+            continue;
+        }
+        // the bot was removed from the room (or the row is broken): not tried again
         tracing::error!(room = %row.room, "An outbox message given up: {reason}");
         note_reason(format!("an outbox message given up: {reason}"));
+    }
+    // a redaction that failed again in this round and keeps failing
+    let tried_after = kk
+        .engine
+        .db
+        .run(|c| store::redaction_attempts(c))
+        .await
+        .unwrap_or_default();
+    let keeps_failing = tried_after.iter().any(|(key, attempts)| {
+        *attempts >= store::STUCK_AFTER
+            && tried_before
+                .iter()
+                .find(|(k, _)| k == key)
+                .is_none_or(|(_, before)| before < attempts)
+    });
+    if keeps_failing {
+        tracing::warn!("A redaction keeps failing; trying again later");
+        note_reason("A redaction keeps failing".to_owned());
     }
     // Nothing of the batch left to send: forget it, and with it who was told.
     for group in groups {
@@ -624,11 +651,12 @@ fn room_of(kk: &Kk, room_id: &str) -> Option<mxbot_common::matrix_sdk::Room> {
         .filter(|r| r.state() == RoomState::Joined)
 }
 
-/// Redact what the database marked, then forget it. Something that keeps
-/// failing is given up after a few tries (and logged, without content).
+/// What the database marked for redaction goes to the outbox, in the chats
+/// the bot is in ([`outbox_clock`] redacts it, right after this); elsewhere
+/// there is nothing it could redact, it is forgotten.
 pub(crate) async fn redact_marked(kk: &Kk) {
     loop {
-        let batch = match kk.engine.db.run(|c| store::doomed(c, 50)).await {
+        let batch = match kk.engine.db.run(|c| store::doomed(c, 500)).await {
             Ok(batch) if !batch.is_empty() => batch,
             Ok(_) => return,
             Err(error) => {
@@ -637,72 +665,21 @@ pub(crate) async fn redact_marked(kk: &Kk) {
                 return;
             }
         };
-        let mut progress = false;
-        for (room_id, event_id, attempts) in batch {
-            let outcome = match (
-                room_of(kk, &room_id),
-                OwnedEventId::try_from(event_id.as_str()),
-            ) {
-                (Some(room), Ok(id)) => {
-                    let reason = Some("🧹 Kummerkasten: cleared");
-                    send::redact(&room, &id, reason, &SendKey::fresh())
-                        .await
-                        .map(drop)
-                }
-                // Not in that room any more, or not an event ID: nothing to do.
-                _ => Ok(()),
-            };
-            let (r, e) = (room_id.clone(), event_id.clone());
-            let forget = match outcome {
-                Ok(()) => true,
-                // Not there (any more): nothing is left to redact.
-                Err(error) if is_gone(&error) => {
-                    tracing::debug!(%error, "Nothing to redact: the event is gone");
-                    true
-                }
-                // Anything else may pass (a hiccup, power levels fixed later):
-                // tried again later, never forgotten while it stays on the server.
-                Err(error) => {
-                    if attempts + 1 >= store::STUCK_AFTER {
-                        tracing::warn!(%error, attempts = attempts + 1, "A redaction keeps failing; trying again later");
-                        note("A redaction keeps failing", &error);
-                    } else {
-                        tracing::debug!(%error, "Redaction failed; will retry");
-                    }
-                    false
-                }
-            };
-            let now = Utc::now();
-            let saved = kk
-                .engine
-                .db
-                .run(move |c| {
-                    if forget {
-                        store::forget_event(c, &r, &e)
-                    } else {
-                        store::retry_event(c, &r, &e, now)
-                    }
-                })
-                .await;
-            if let Err(error) = saved {
-                tracing::error!(%error, "Could not update a redaction");
-                note("Could not update a redaction", &error);
-                return;
-            }
-            progress |= forget;
-            tokio::time::sleep(REDACT_PAUSE).await;
-        }
-        if !progress {
-            // Only retries left in this batch: try again next tick.
+        let (redact, forget): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .map(|(room_id, event_id, _)| (room_id, event_id))
+            .partition(|(room_id, _)| room_of(kk, room_id).is_some());
+        if let Err(error) = kk
+            .engine
+            .db
+            .run(move |c| store::hand_over(c, &redact, &forget))
+            .await
+        {
+            tracing::error!(%error, "Could not hand redactions to the outbox");
+            note("Could not hand redactions to the outbox", &error);
             return;
         }
     }
-}
-
-/// The homeserver says the event doesn't exist (redacting it is pointless).
-fn is_gone(error: &mxbot_common::matrix_sdk::Error) -> bool {
-    use mxbot_common::matrix_sdk::ruma::api::error::ErrorKind;
-    matches!(error.client_api_error_kind(), Some(ErrorKind::NotFound))
 }
 
 /// Chats a resident left: once everything tracked there is redacted, the

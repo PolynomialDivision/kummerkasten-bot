@@ -14,7 +14,7 @@ use mxbot_common::{
     rooms::DynamicRooms,
     send::{self, SendKey},
     settings::Settings,
-    supervise::supervise_ticking,
+    supervise::{supervise, supervise_ticking},
     Bot,
 };
 use tokio::sync::{Notify, RwLock};
@@ -180,23 +180,27 @@ async fn main() -> Result<()> {
         .start(&config.matrix, &config.security)
         .await?;
 
+    let engine = engine::Engine::new(db, secrets, zone)
+        .with_threshold({
+            let settings = settings.clone();
+            Arc::new(move || settings.get().privacy_threshold() as i64)
+        })
+        .survey_only(survey);
+    let wake = Arc::new(Notify::new());
+    let screens = dm::screens(&bot.client, &engine, &wake);
     let kk = dm::Kk {
         client: bot.client.clone(),
         bot: bot.user_id.clone(),
-        engine: engine::Engine::new(db, secrets, zone)
-            .with_threshold({
-                let settings = settings.clone();
-                Arc::new(move || settings.get().privacy_threshold() as i64)
-            })
-            .survey_only(survey),
+        engine,
         settings,
         rooms,
         ops: Arc::new(RwLock::new(())),
-        wake: Arc::new(Notify::new()),
+        wake,
         pending_starts: Arc::default(),
         test_users: test.then(|| Arc::new(config.security.admin_users.clone())),
         managed_rooms: config.kummerkasten.rooms.clone().map(Arc::new),
         calendar: Arc::new(std::sync::Mutex::new(calendar_status)),
+        screens,
     };
 
     inbound(&bot, &kk).await?.start().await?;
@@ -207,6 +211,8 @@ async fn main() -> Result<()> {
     if survey {
         dm::survey_cleanup(&kk).await;
     }
+    // What a screen had to wait for (the server away), as long as the bot runs.
+    supervise("screen updates", kk.screens.clone().run());
     // Screens a crash left behind, before anyone taps on them.
     dm::resume_screens(&kk).await;
     // A message a stop interrupted while it was being sent goes again with its transaction
@@ -264,16 +270,7 @@ async fn inbound(bot: &Bot, kk: &dm::Kk) -> Result<InboundBuilder> {
             let kk = kk.clone();
             move |room: OwnedRoomId| {
                 let kk = kk.clone();
-                async move {
-                    kk.engine
-                        .db
-                        .run(move |c| store::tracked_taps(c, room.as_str()))
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|id| OwnedEventId::try_from(id).ok())
-                        .collect()
-                }
+                async move { dm::tracked(&kk, &room).await }
             }
         })
         .rooms(Rooms::check_kind({

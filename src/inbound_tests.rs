@@ -215,14 +215,17 @@ async fn bench(her_chat_encrypted: bool) -> Bench {
     let settings = Settings::load(dir.path().join("settings.json"), Tunables::default())
         .await
         .unwrap();
+    let engine = Engine::new(db, Secrets::from_master(&[7; 32]), plenums::tests::zone());
+    let wake = Arc::default();
     let kk = Kk {
         client: bot.client.clone(),
         bot: bot.user_id.clone(),
-        engine: Engine::new(db, Secrets::from_master(&[7; 32]), plenums::tests::zone()),
+        screens: dm::screens(&bot.client, &engine, &wake),
+        engine,
         settings,
         rooms: DynamicRooms::new([room(HOUSE).to_owned()]),
         ops: Arc::default(),
-        wake: Arc::default(),
+        wake,
         pending_starts: Arc::default(),
         test_users: None,
         managed_rooms: None,
@@ -804,16 +807,10 @@ async fn a_tap_on_her_screen_in_a_sync_gap_moves_her_on_once_and_is_kept_as_an_i
     assert_eq!(row, (String::new(), None));
     // what the bot asks the server for: her (new) screen in her chat, the entry message in the
     // house room, nothing elsewhere
-    let tracked = |room: &'static str| {
-        bench
-            .kk
-            .engine
-            .db
-            .run(move |c| store::tracked_taps(c, room))
-    };
-    assert_eq!(tracked(CHAT).await.unwrap(), [bench.screen().await.0]);
-    assert_eq!(tracked(HOUSE).await.unwrap().len(), 1);
-    assert!(tracked(OTHER).await.unwrap().is_empty());
+    let tracked = |room_id: &'static str| dm::tracked(&bench.kk, room(room_id));
+    assert_eq!(tracked(CHAT).await, [bench.screen().await.0]);
+    assert_eq!(tracked(HOUSE).await.len(), 1);
+    assert!(tracked(OTHER).await.is_empty());
 }
 
 // ── Her screen: edited in place, posted anew, its buttons, the tap, a restart ──────────────
@@ -893,6 +890,7 @@ fn line(sent: &Sent) -> String {
 /// The clock's round that redacts what was marked for it.
 async fn redaction_round(kk: &Kk) {
     crate::scheduler::redact_marked(kk).await;
+    crate::scheduler::outbox_clock(kk).await;
 }
 
 /// Every redaction that waits after a failure may be tried again now.
@@ -910,12 +908,14 @@ async fn redactions_due(kk: &Kk) {
 
 /// The bot as it is after a restart: the same database and store, nothing in memory.
 async fn restarted(bench: &Bench) -> Kk {
+    let engine = Engine::new(
+        bench.kk.engine.db.clone(),
+        Secrets::from_master(&[7; 32]),
+        plenums::tests::zone(),
+    );
     Kk {
-        engine: Engine::new(
-            bench.kk.engine.db.clone(),
-            Secrets::from_master(&[7; 32]),
-            plenums::tests::zone(),
-        ),
+        screens: dm::screens(&bench.bot.client, &engine, &bench.kk.wake),
+        engine,
         ..bench.kk.clone()
     }
 }
@@ -1157,4 +1157,27 @@ async fn a_redaction_that_fails_is_tried_again_later_and_the_others_go_meanwhile
     redactions_due(&bench.kk).await;
     redaction_round(&bench.kk).await;
     assert_eq!(bench.lines_in_her_chat().await, Vec::<String>::new());
+}
+
+/// Her screen shown again as it is (a tap on a button the step no longer has, a step shown
+/// again): no edit with the same text (before: one, each time).
+#[tokio::test]
+async fn her_screen_shown_again_unchanged_is_no_edit() {
+    let bench = kummerkasten_bot_reading_her_chat().await;
+    let who = crate::engine::Who {
+        mxid: ALICE.to_owned(),
+        rooms: vec![HOUSE.to_owned()],
+    };
+    let (screen, _) = bench.screen().await;
+    for _ in 0..2 {
+        let again = bench
+            .kk
+            .engine
+            .current_screen(&who, CHAT, Utc::now(), chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        dm::deliver(&bench.kk, &bench.her_chat(), ALICE, again).await;
+    }
+    assert_eq!(bench.lines_in_her_chat().await, Vec::<String>::new());
+    assert_eq!(bench.screen().await.0, screen);
 }

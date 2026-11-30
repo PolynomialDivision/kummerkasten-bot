@@ -156,7 +156,8 @@ pub fn pending_notices(conn: &Connection) -> Result<Vec<Resident>> {
     let mut stmt = conn.prepare(&format!(
         "{RESIDENT} r WHERE pending_notice IS NOT NULL AND dm_room_id IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM dm_events e
-                           WHERE e.room_id = r.dm_room_id AND e.doomed = 1)"
+                           WHERE e.room_id = r.dm_room_id AND e.doomed = 1)
+           AND NOT EXISTS ({REDACTING} AND o.room_id = r.dm_room_id)"
     ))?;
     let rows = stmt.query_map([], resident)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -210,11 +211,12 @@ pub fn drop_dm(conn: &Connection, mxid: &str, room_id: &str) -> Result<()> {
 
 /// Left chats with nothing left to redact: the bot may leave them now.
 pub fn rooms_to_leave(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT room_id FROM leaving_rooms l
          WHERE NOT EXISTS (SELECT 1 FROM dm_events e WHERE e.room_id = l.room_id)
-         ORDER BY since",
-    )?;
+           AND NOT EXISTS ({REDACTING} AND o.room_id = l.room_id)
+         ORDER BY since"
+    ))?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -297,7 +299,13 @@ pub fn doom_event(conn: &Connection, room_id: &str, event_id: &str) -> Result<us
     )?)
 }
 
-/// Events marked for redaction and due: `(room_id, event_id, attempts)`.
+/// Redactions handed to the outbox that still wait to go (`o` is the row): the
+/// start of a query, `AND …` follows.
+const REDACTING: &str = "SELECT 1 FROM mxbot_outbox o
+     WHERE o.dedup_key LIKE 'kk:redact:%' AND o.state IN ('pending', 'sending')";
+
+/// Events marked for redaction and due: `(room_id, event_id, attempts)` (an
+/// older version waited between tries itself: `retry_at`).
 pub fn doomed(conn: &Connection, limit: usize) -> Result<Vec<(String, String, i64)>> {
     let mut stmt = conn.prepare(
         "SELECT room_id, event_id, attempts FROM dm_events
@@ -324,38 +332,49 @@ pub fn forget_event(conn: &Connection, room_id: &str, event_id: &str) -> Result<
 }
 
 /// After this many failed attempts a redaction counts as stuck: it is still
-/// tried (less often), and admins see it in `!kk round`.
+/// tried (less often, the outbox's pause), and admins see it in `!kk round`.
 pub const STUCK_AFTER: i64 = 5;
 
-/// A redaction failed: try again later, waiting longer each time (1, 2, 4
-/// … minutes, at most 6 hours). Never given up while it might still work.
-pub fn retry_event(
+/// What is marked for redaction goes to the outbox, which redacts it (tried
+/// again, waiting longer each time, never given up while it may still be
+/// there): `redact` as its rows, in one transaction with forgetting them here;
+/// `forget` (chats the bot is not in any more: nothing it could redact) is just
+/// forgotten. How many went to the outbox.
+pub fn hand_over(
     conn: &Connection,
-    room_id: &str,
-    event_id: &str,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    let attempts: i64 = conn
-        .query_row(
-            "SELECT attempts FROM dm_events WHERE room_id = ?1 AND event_id = ?2",
-            params![room_id, event_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(0);
-    let wait = chrono::Duration::minutes((1i64 << attempts.clamp(0, 9)).min(360));
-    conn.execute(
-        "UPDATE dm_events SET attempts = attempts + 1, retry_at = ?3
-         WHERE room_id = ?1 AND event_id = ?2",
-        params![room_id, event_id, time::to_text(now + wait)],
+    redact: &[(String, String)],
+    forget: &[(String, String)],
+) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let mut handed = 0;
+    for (room_id, event_id) in redact {
+        if let Some(redaction) = crate::outbox::redaction(room_id, event_id) {
+            mxbot_common::outbox::sqlite::enqueue(&tx, &redaction)?;
+            handed += 1;
+        }
+        forget_event(&tx, room_id, event_id)?;
+    }
+    for (room_id, event_id) in forget {
+        forget_event(&tx, room_id, event_id)?;
+    }
+    tx.commit()?;
+    Ok(handed)
+}
+
+/// The failed tries of each redaction still to go: `(its outbox key, tries)`.
+pub fn redaction_attempts(conn: &Connection) -> Result<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT dedup_key, attempts FROM mxbot_outbox
+         WHERE dedup_key LIKE 'kk:redact:%' AND state IN ('pending', 'sending')",
     )?;
-    Ok(())
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Redactions that keep failing (see [`STUCK_AFTER`]).
 pub fn stuck_redactions(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(
-        "SELECT count(*) FROM dm_events WHERE doomed = 1 AND attempts >= ?1",
+        &format!("SELECT count(*) FROM ({REDACTING} AND o.attempts >= ?1)"),
         [STUCK_AFTER],
         |r| r.get(0),
     )?)
@@ -481,21 +500,27 @@ pub fn add_entry(conn: &Connection, room_id: &str, event_id: &str) -> Result<()>
     Ok(())
 }
 
+/// The residents' live screens: `(room, event)`, each in the resident's chat.
+pub fn screens(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.room_id, s.screen_event_id FROM sessions s JOIN residents r ON r.mxid = s.mxid
+          WHERE r.dm_room_id = s.room_id AND s.screen_event_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Entry messages per room whose taps are read back besides the standing one.
 const TRACKED_ENTRIES: i64 = 3;
 
-/// The bot's messages in `room_id` whose taps are read back after a gap (event IDs): the live
-/// screen of the resident whose chat it is, and in an authorized room the standing entry
-/// message and the newest [`TRACKED_ENTRIES`] messages with a 📮. A 📮 that comes live counts
-/// on any of them ([`is_entry`]).
-pub fn tracked_taps(conn: &Connection, room_id: &str) -> Result<Vec<String>> {
+/// The entry messages in `room_id` whose taps are read back after a gap (event IDs): the
+/// standing entry message and the newest [`TRACKED_ENTRIES`] messages with a 📮. A 📮 that
+/// comes live counts on any of them ([`is_entry`]). (A chat's screen: `dm::tracked`.)
+pub fn tracked_entries(conn: &Connection, room_id: &str) -> Result<Vec<String>> {
     // `rowid` is the order they were posted in: rows are never deleted, and posting one
     // again (the outbox) keeps its row
     let mut stmt = conn.prepare(
-        "SELECT s.screen_event_id FROM sessions s JOIN residents r ON r.mxid = s.mxid
-          WHERE r.dm_room_id = ?1 AND s.room_id = ?1 AND s.screen_event_id IS NOT NULL
-         UNION
-         SELECT event_id FROM posted_entries WHERE room_id = ?1
+        "SELECT event_id FROM posted_entries WHERE room_id = ?1
          UNION
          SELECT event_id FROM
            (SELECT event_id FROM entry_messages WHERE room_id = ?1 ORDER BY rowid DESC LIMIT ?2)",
@@ -584,25 +609,53 @@ mod tests {
     }
 
     #[test]
-    fn failed_redactions_back_off_and_are_never_given_up() {
+    fn marked_events_go_to_the_outbox_and_hold_the_chat_until_they_are_redacted() {
         let conn = with_house_calendar(at(2026, 11, 2, 12));
+        conn.execute(
+            "INSERT INTO residents (mxid, dm_room_id, dm_joined, created_at) VALUES ('@a:x', '!a:x', 1, 'x')",
+            [],
+        )
+        .unwrap();
         record_event(&conn, "!a:x", "$1", true).unwrap();
-        crate::engine::tidy(&conn, "!a:x").unwrap();
-        let now = chrono::Utc::now();
-        for _ in 0..STUCK_AFTER {
-            retry_event(&conn, "!a:x", "$1", now).unwrap();
-        }
-        // Waiting for its next attempt: not due now.
-        assert!(doomed(&conn, 10).unwrap().is_empty());
+        record_event(&conn, "!a:x", "$2", true).unwrap();
+        drop_dm(&conn, "@a:x", "!a:x").unwrap();
+        conn.execute(
+            "UPDATE residents SET pending_notice = 'x', dm_room_id = '!a:x'",
+            [],
+        )
+        .unwrap();
+        let doomed: Vec<(String, String)> = doomed(&conn, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(r, e, _)| (r, e))
+            .collect();
+        // one to redact, one in a chat the bot is not in any more: just forgotten
+        assert_eq!(
+            hand_over(&conn, &doomed[..1], &doomed[1..]).unwrap(),
+            1,
+            "{doomed:?}"
+        );
+        assert!(super::doomed(&conn, 10).unwrap().is_empty());
+        let row = mxbot_common::outbox::sqlite::by_key(&conn, "kk:redact:!a:x:$1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.event_type, "m.room.redaction");
+        // waiting to go: the chat is not left yet, no notice yet
+        assert!(rooms_to_leave(&conn).unwrap().is_empty());
+        assert!(pending_notices(&conn).unwrap().is_empty());
+        conn.execute("UPDATE mxbot_outbox SET attempts = ?1", [STUCK_AFTER])
+            .unwrap();
         assert_eq!(stuck_redactions(&conn).unwrap(), 1);
-        // Due again later, still tracked.
-        conn.execute("UPDATE dm_events SET retry_at = '2000-01-01T00:00:00Z'", [])
-            .unwrap();
-        assert_eq!(doomed(&conn, 10).unwrap().len(), 1);
-        let attempts: i64 = conn
-            .query_row("SELECT attempts FROM dm_events", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(attempts, STUCK_AFTER);
+        assert_eq!(
+            redaction_attempts(&conn).unwrap(),
+            [(row.key.clone(), STUCK_AFTER)]
+        );
+        // not counted as a message waiting
+        assert_eq!(crate::outbox::waiting(&conn).unwrap(), (0, 0));
+        // done (and forgotten by the outbox): the bot may leave
+        conn.execute("DELETE FROM mxbot_outbox", []).unwrap();
+        assert_eq!(rooms_to_leave(&conn).unwrap(), ["!a:x"]);
+        assert_eq!(stuck_redactions(&conn).unwrap(), 0);
     }
 
     #[test]
@@ -697,16 +750,16 @@ mod tests {
             add_entry(&conn, "!h:x", id).unwrap();
         }
         add_entry(&conn, "!t:x", "$t1").unwrap();
-        let mut tracked = tracked_taps(&conn, "!h:x").unwrap();
+        let mut tracked = tracked_entries(&conn, "!h:x").unwrap();
         tracked.sort();
         assert_eq!(tracked, ["$a3", "$a4", "$a5", "$standing"]);
-        assert_eq!(tracked_taps(&conn, "!t:x").unwrap(), ["$t1"]);
+        assert_eq!(tracked_entries(&conn, "!t:x").unwrap(), ["$t1"]);
         // live, a 📮 on any of them still counts
         assert!(is_entry(&conn, "!h:x", "$a1").unwrap());
         // a standing entry among the newest three is asked for once
         add_entry(&conn, "!t:x", "$t2").unwrap();
         mark_entry_posted(&conn, "!t:x", "$t2").unwrap();
-        let mut tracked = tracked_taps(&conn, "!t:x").unwrap();
+        let mut tracked = tracked_entries(&conn, "!t:x").unwrap();
         tracked.sort();
         assert_eq!(tracked, ["$t1", "$t2"]);
     }

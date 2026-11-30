@@ -561,9 +561,12 @@ participations (run, HMAC key)        responses (UUID) ── answers ── ans
   launch, notices sent, reminders sent). Chat events are tracked only to
   redact them after the plenum, with the day (not the time) they were sent.
   The homeserver itself of course still has the messages it delivered until
-  they are redacted. A redaction that fails is tried again with a growing
-  wait (up to 6 hours) and is never given up while the message may still
-  be there; `!kk round` shows how many keep failing. When a resident leaves
+  they are redacted. What is to be redacted is handed to the outbox, one row
+  each (the chat, the event, when it was handed over, its tries), deleted once
+  it went; a redaction that fails is tried again with a growing wait (up to 6
+  hours) and is never given up while the message may still be there; `!kk
+  round` shows how many keep failing. A screen waiting for the server (the
+  homeserver away) waits in memory only, nothing of it in the database. When a resident leaves
   their chat, the bot redacts what it tracked there first and leaves the
   room afterwards.
 

@@ -10,22 +10,19 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use mxbot_common::{
     dispatch::{Member, Reaction, Said},
+    live::{self, Live, Purpose, Show, View},
     matrix_sdk::{
-        self,
-        room::{IncludeRelations, RelationsOptions},
         ruma::{
-            api::error::ErrorKind,
-            events::{
-                reaction::SyncReactionEvent, relation::RelationType, room::member::MembershipState,
-                room::message::MessageType, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
-            },
-            OwnedEventId, OwnedRoomId, OwnedUserId, RoomVersionId, TransactionId, UInt, UserId,
+            events::{room::member::MembershipState, room::message::MessageType},
+            EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, TransactionId,
+            UserId,
         },
         Client, Room, RoomState,
     },
-    reaction,
+    outbox::{memory::MemoryStore, Outbox, Policy},
+    reaction::{self, Buttons},
     rooms::DynamicRooms,
-    send::{self, SendKey},
+    send::{self, Occurrence, SendKey},
     settings::Settings,
 };
 use tokio::sync::{Notify, RwLock};
@@ -80,6 +77,8 @@ pub struct Kk {
     pub managed_rooms: Option<Arc<Vec<crate::config::RoomConfig>>>,
     /// Where the plenum's dates come from, and how the last read went.
     pub calendar: Arc<std::sync::Mutex<crate::calendar::Status>>,
+    /// The residents' screens ([`screens`]).
+    pub screens: Screens,
 }
 
 pub type PendingStarts =
@@ -166,14 +165,14 @@ impl Kk {
 /// Send `msgs` to `mxid`'s chat `room`, tracking every event (edits too:
 /// they carry content).
 ///
-/// A chat has one screen, the message whose buttons work. A new screen
-/// edits it in place while it is still the last message in the chat and
-/// part of the current flow ([`store::screen_is_editable`]); its buttons are
-/// brought in line with the new view. Otherwise (something was said after
-/// it, the flow ended, an older screen) a fresh screen is sent and the old
-/// one is redacted right away. Notes and receipts are messages of their
-/// own; a receipt with buttons (the deletion code) becomes the screen but
-/// is never edited.
+/// A chat has one screen, the message whose buttons work: a live message
+/// ([`Screens`]). A new screen edits it in place while it is still the last
+/// message in the chat and part of the current flow
+/// ([`store::screen_is_editable`]); its buttons are brought in line with the
+/// new view. Otherwise (something was said after it, the flow ended, an older
+/// screen) a fresh screen is sent and the old one is redacted right away. Notes
+/// and receipts are messages of their own; a receipt with buttons (the
+/// deletion code) becomes the screen but is never edited.
 pub async fn deliver(kk: &Kk, room: &Room, mxid: &str, msgs: Vec<Msg>) {
     deliver_txn(kk, room, mxid, msgs, None).await;
 }
@@ -190,8 +189,8 @@ pub async fn deliver_txn(
 ) -> bool {
     let mut first = None;
     for msg in msgs {
-        if msg.live && msg.kind != Kind::Receipt {
-            let shown = show_screen(kk, room, mxid, &msg, txn.take()).await;
+        if msg.live {
+            let shown = show_screen(kk, room, mxid, msg, txn.take()).await;
             first.get_or_insert(shown);
             continue;
         }
@@ -209,18 +208,6 @@ pub async fn deliver_txn(
         };
         first.get_or_insert(true);
         record(kk, room, &event_id, msg.in_session()).await;
-        if msg.live {
-            // The code receipt: its buttons work, it isn't edited.
-            let buttons = add_buttons(kk, room, &event_id, &msg.buttons, false).await;
-            let complete = buttons.len() == msg.buttons.len();
-            if let Err(error) = kk
-                .engine
-                .screen_shown(mxid, event_id.as_str(), complete)
-                .await
-            {
-                tracing::error!(%error, "Could not remember the live screen");
-            }
-        }
     }
     first.unwrap_or(true)
 }
@@ -235,26 +222,29 @@ const UNSURE: &str =
     "📡 I couldn't check that with the server just now.\n⏳ Nothing is lost: please try again in a moment.";
 
 /// Show `msg` as the chat's screen: edit the current one, or send a fresh
-/// one (with `txn` if given). Returns whether it is shown.
+/// one (with `txn` if given). Returns whether it is shown (or out, waiting
+/// for its buttons).
 async fn show_screen(
     kk: &Kk,
     room: &Room,
     mxid: &str,
-    msg: &Msg,
+    msg: Msg,
     txn: Option<&TransactionId>,
 ) -> bool {
-    let room_id = room.room_id().to_string();
+    let room_id = room.room_id().to_owned();
     let current = kk
         .engine
         .screen_event(mxid)
         .await
         .ok()
         .flatten()
-        .filter(|(r, _)| *r == room_id)
-        .map(|(_, e)| e);
-    if let Some(event) = &current {
-        let (r, e) = (room_id.clone(), event.clone());
-        let (editable, had) = kk
+        .filter(|(r, _)| r == room_id.as_str())
+        .and_then(|(_, e)| OwnedEventId::try_from(e).ok());
+    let mut editable = false;
+    // A receipt (the deletion code) is never edited.
+    if let (Some(event), false) = (&current, msg.kind == Kind::Receipt) {
+        let (r, e) = (room_id.to_string(), event.to_string());
+        let (can, had) = kk
             .engine
             .db
             .run(move |c| {
@@ -270,197 +260,265 @@ async fn show_screen(
         // buttons puts the ones used before (⬅️) at their old place. Harmless
         // while all are shown; with more than Element shows, a fresh screen,
         // so the step buttons it puts first are the ones in sight.
-        let editable = editable && screens::can_edit_reaction_order(&had, &msg.buttons);
-        if editable {
-            match edit_screen(kk, room, event, msg).await {
-                Ok(complete) => {
-                    if let Err(error) = kk.engine.screen_shown(mxid, event, complete).await {
-                        tracing::error!(%error, "Could not confirm the screen");
-                    }
-                    return true;
-                }
-                // Gone, or the server refused: a fresh screen instead, so
-                // nobody is left with a dead one.
-                Err(error) => {
-                    tracing::warn!(%error, "Could not edit the screen; sending a fresh one")
-                }
-            }
-        }
+        editable = can && screens::can_edit_reaction_order(&had, &msg.buttons);
+        // what the bot's ledger says is under it, if the server can't say
+        kk.screens.know_buttons(&room_id, event, buttons_of(&had));
     }
-    let content = markup::notice(&msg.text);
-    let sent = send::post(room, &content, &key_of(txn)).await;
-    let event_id = match sent {
-        Ok(id) => id,
-        Err(error) => {
-            tracing::warn!(%error, "Could not send to a Kummerkasten chat");
-            return false;
-        }
+    kk.screens.source().will_show(&room_id, msg);
+    let how = match editable {
+        true => Show::default(),
+        false => Show::anew(false),
     };
-    record(kk, room, &event_id, true).await;
-    // Known as the screen before its buttons arrive: a tap meanwhile is
-    // handled, and the screen stays pending until they are all there.
-    if let Err(error) = kk.engine.screen_shown(mxid, event_id.as_str(), false).await {
-        tracing::error!(%error, "Could not remember the live screen");
-    }
-    let buttons = add_buttons(kk, room, &event_id, &msg.buttons, true).await;
-    if buttons.len() == msg.buttons.len() {
-        if let Err(error) = kk.engine.screen_shown(mxid, event_id.as_str(), true).await {
-            tracing::error!(%error, "Could not confirm the screen");
+    let how = match txn {
+        Some(txn) => how.keyed(SendKey::stored(txn.to_owned())),
+        None => how,
+    };
+    match kk.screens.show_as(SCREEN, &room_id, how).await {
+        Ok(out) => out,
+        Err(error) => {
+            tracing::error!(%error, "Could not show a screen");
+            false
         }
     }
-    let (r, e, old) = (room_id, event_id.to_string(), current);
-    let saved = kk
-        .engine
-        .db
-        .run(move |c| {
-            store::set_screen_buttons(c, &r, &e, &buttons)?;
-            // The screen it replaces goes now, not at the end of the flow.
-            Ok(match old {
-                Some(old) if old != e => store::replace_screen(c, &r, &old)?,
-                _ => 0,
-            })
-        })
-        .await;
-    match saved {
-        Ok(replaced) if replaced > 0 => kk.wake.notify_one(),
-        Ok(_) => {}
-        Err(error) => tracing::error!(%error, "Could not remember the screen's buttons"),
-    }
-    true
 }
 
-/// Edit the screen `event` to show `msg`, then bring its buttons in line:
-/// the bot's reactions that still fit (a common start) stay, the rest are
-/// redacted and the new ones added in order, so every button shown works
-/// and they keep the order of [`screens::View::keys`] (the text's, but on
-/// a crowded screen the step buttons first: the caller sends those as a
-/// fresh screen when their order would change).
-///
-/// An error means the edit itself did not go out (the caller sends a fresh
-/// screen then). Once it is out, trouble with the bookkeeping is logged:
-/// a second screen would be worse than a button ledger that is behind.
-/// Returns whether every button of the new view is in place.
-async fn edit_screen(kk: &Kk, room: &Room, event: &str, msg: &Msg) -> Result<bool> {
-    let original = OwnedEventId::try_from(event).context("not an event ID")?;
-    let edit = markup::edit(&msg.text, original.clone());
-    let edit_id = send::post(room, &edit, &SendKey::fresh()).await?;
-    let room_id = room.room_id().to_string();
-    let ledger = {
-        let (r, e, x) = (room_id.clone(), event.to_owned(), edit_id.to_string());
-        kk.engine
+/// The live message of a chat: its screen (the room is the chat).
+pub const SCREEN: &str = "screen";
+
+/// The residents' screens, one per chat ([`mxbot_common::live`]). Kept in
+/// memory only: what waits for the server is shown again after a restart from
+/// the saved step ([`resume_screens`]).
+pub type Screens = Live<Screen, MemoryStore>;
+
+/// The screens of `engine`'s chats, sent through `client`; `wake` wakes the
+/// clock when a replaced screen is to be redacted.
+pub fn screens(client: &Client, engine: &Engine, wake: &Arc<Notify>) -> Screens {
+    let outbox = Outbox::new("screens", MemoryStore::default()).with_policy(Policy {
+        forget_done: true,
+        ..Policy::default()
+    });
+    Live::new(
+        client.clone(),
+        Screen {
+            engine: engine.clone(),
+            wake: Arc::clone(wake),
+            views: Arc::default(),
+        },
+        outbox,
+    )
+    .reading_buttons_back()
+    .reposting_refused_edits()
+}
+
+/// The bot's side of the screens: where they are (the sessions), what each
+/// shows (the view the engine gave last, in memory until it is shown) and the
+/// bookkeeping of every event it sends, so all of it is redacted with the flow
+/// or round.
+#[derive(Clone)]
+pub struct Screen {
+    engine: Engine,
+    wake: Arc<Notify>,
+    views: Arc<std::sync::Mutex<Views>>,
+}
+
+/// Per chat the view to show (numbered) and the number of the one rendered last.
+#[derive(Default)]
+struct Views {
+    next: u64,
+    to_show: std::collections::HashMap<OwnedRoomId, (u64, Msg)>,
+    rendered: std::collections::HashMap<OwnedRoomId, u64>,
+}
+
+impl Screen {
+    /// `room`'s screen is to show `msg` (rendered when it goes out).
+    fn will_show(&self, room: &RoomId, msg: Msg) {
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        views.next += 1;
+        let n = views.next;
+        views.to_show.insert(room.to_owned(), (n, msg));
+    }
+
+    fn view(&self, room: &RoomId) -> Option<Msg> {
+        let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        views.to_show.get(room).map(|(_, msg)| msg.clone())
+    }
+
+    /// The view `room` shows now is the one rendered last: it is not kept (its
+    /// text may hold a deletion code), unless a newer one waits.
+    fn shown(&self, room: &RoomId) {
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let rendered = views.rendered.remove(room);
+        if rendered.is_some() && views.to_show.get(room).map(|(n, _)| *n) == rendered {
+            views.to_show.remove(room);
+        }
+    }
+
+    async fn resident(&self, room: &RoomId) -> Option<String> {
+        let room = room.to_string();
+        self.engine
             .db
-            .run(move |c| {
-                store::record_edit(c, &r, &x, &e)?;
-                Ok(store::screen_buttons(c, &r, &e)?.unwrap_or_default())
-            })
+            .run(move |c| store::resident_by_room(c, &room))
             .await
-            .unwrap_or_else(|error| {
-                tracing::error!(%error, "Could not record a screen edit");
-                Vec::new()
+            .ok()
+            .flatten()
+            .map(|r| r.mxid)
+    }
+}
+
+impl live::Source for Screen {
+    async fn shown(&self) -> Vec<live::Shown> {
+        self.engine
+            .db
+            .run(|c| store::screens(c))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(room, event)| {
+                let room = OwnedRoomId::try_from(room).ok()?;
+                let event = OwnedEventId::try_from(event).ok()?;
+                Some(live::Shown::new(SCREEN, &room, &event).taps())
             })
-    };
-    // What is really under the message, asked of the server: a reaction
-    // whose redaction is still waiting, or one a crash kept out of the
-    // ledger, is seen (and tracked) instead of fought with.
-    let old = match server_buttons(kk, room, &original).await {
-        Ok(found) => {
-            for (_, reaction) in &found {
-                let (r, x, e) = (room_id.clone(), reaction.clone(), event.to_owned());
-                let _ = kk
-                    .engine
-                    .db
-                    .run(move |c| store::record_button(c, &r, &x, &e, true))
-                    .await;
-            }
-            found
-        }
-        Err(error) => {
-            tracing::debug!(%error, "Could not list the buttons; going by the ledger");
-            ledger
-        }
-    };
-    let keep = screens::buttons_kept(&old, &msg.buttons);
-    for (_, reaction) in &old[keep..] {
-        // Taken away now; when that fails, it is marked for the redaction
-        // worker (retried with backoff) instead of being forgotten.
-        let gone = match OwnedEventId::try_from(reaction.as_str()) {
-            Ok(id) => send::redact(room, &id, None, &SendKey::fresh())
-                .await
-                .is_ok(),
-            Err(_) => false,
+            .collect()
+    }
+
+    async fn render(&self, _id: &str, room: &RoomId, _purpose: Purpose) -> Option<View> {
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let (n, msg) = views.to_show.get(room).cloned()?;
+        views.rendered.insert(room.to_owned(), n);
+        Some(View::new(markup::notice(&msg.text)).buttons(&msg.buttons))
+    }
+
+    async fn posted(&self, _id: &str, room: &RoomId, event: &EventId) {
+        let receipt = self.view(room).is_some_and(|m| m.kind == Kind::Receipt);
+        let Some(mxid) = self.resident(room).await else {
+            return;
         };
-        let (r, x) = (room_id.clone(), reaction.clone());
-        let saved = kk
+        let old = self
+            .engine
+            .screen_event(&mxid)
+            .await
+            .ok()
+            .flatten()
+            .filter(|(r, _)| r == room.as_str())
+            .map(|(_, e)| e);
+        let (r, e) = (room.to_string(), event.to_string());
+        if let Err(error) = self
+            .engine
+            .db
+            .run(move |c| store::record_event(c, &r, &e, !receipt))
+            .await
+        {
+            tracing::error!(%error, "Could not record a chat event");
+        }
+        // Known as the screen before its buttons arrive: a tap meanwhile is
+        // handled, and the screen stays pending until they are all there.
+        if let Err(error) = self.engine.screen_shown(&mxid, event.as_str(), false).await {
+            tracing::error!(%error, "Could not remember the live screen");
+        }
+        // The screen it replaces goes now, not at the end of the flow (a
+        // receipt replaces none: it is no step of the flow).
+        let replaced = match old {
+            Some(old) if !receipt && old != event.as_str() => {
+                let r = room.to_string();
+                self.engine
+                    .db
+                    .run(move |c| store::replace_screen(c, &r, &old))
+                    .await
+            }
+            _ => Ok(0),
+        };
+        match replaced {
+            Ok(n) if n > 0 => self.wake.notify_one(),
+            Ok(_) => {}
+            Err(error) => tracing::error!(%error, "Could not mark a replaced screen"),
+        }
+    }
+
+    async fn buttons_placed(&self, _id: &str, room: &RoomId, event: &EventId, buttons: &Buttons) {
+        let in_session = self.view(room).is_none_or(|m| m.kind != Kind::Receipt);
+        let now: Vec<(String, String)> = buttons
+            .0
+            .iter()
+            .map(|(key, reaction)| (key.clone(), reaction.to_string()))
+            .collect();
+        let (r, e) = (room.to_string(), event.to_string());
+        let saved = self
             .engine
             .db
             .run(move |c| {
-                if gone {
-                    store::forget_event(c, &r, &x)
-                } else {
-                    store::doom_event(c, &r, &x).map(drop)
+                let before = store::screen_buttons(c, &r, &e)?.unwrap_or_default();
+                // each tracked with the message: it goes (redacted) when it does
+                for (_, reaction) in &now {
+                    store::record_button(c, &r, reaction, &e, in_session)?;
                 }
+                // taken away: nothing left to redact
+                for (_, reaction) in before
+                    .iter()
+                    .filter(|(_, x)| !now.iter().any(|(_, y)| x == y))
+                {
+                    store::forget_event(c, &r, reaction)?;
+                }
+                store::set_screen_buttons(c, &r, &e, &now)
             })
             .await;
         if let Err(error) = saved {
-            tracing::error!(%error, "Could not note a removed button");
-        }
-        if !gone {
-            tracing::warn!("Could not take a button away; it is queued for redaction");
-            kk.wake.notify_one();
+            tracing::error!(%error, "Could not remember the screen's buttons");
         }
     }
-    let mut buttons = old[..keep].to_vec();
-    buttons.extend(add_buttons(kk, room, &original, &msg.buttons[keep..], true).await);
-    let complete = buttons.len() == msg.buttons.len();
-    let (r, e) = (room_id, event.to_owned());
-    if let Err(error) = kk
-        .engine
-        .db
-        .run(move |c| store::set_screen_buttons(c, &r, &e, &buttons))
-        .await
-    {
-        tracing::error!(%error, "Could not remember the screen's buttons");
+
+    async fn edited(&self, _id: &str, room: &RoomId, event: &EventId, edit: &EventId) {
+        let (r, e, x) = (room.to_string(), event.to_string(), edit.to_string());
+        if let Err(error) = self
+            .engine
+            .db
+            .run(move |c| store::record_edit(c, &r, &x, &e))
+            .await
+        {
+            tracing::error!(%error, "Could not record a screen edit");
+        }
     }
-    Ok(complete)
+
+    async fn showing(&self, _id: &str, room: &RoomId, event: &EventId, complete: bool) {
+        self.shown(room);
+        let Some(mxid) = self.resident(room).await else {
+            return;
+        };
+        if let Err(error) = self
+            .engine
+            .screen_shown(&mxid, event.as_str(), complete)
+            .await
+        {
+            tracing::error!(%error, "Could not confirm the screen");
+        }
+    }
 }
 
-/// The bot's reactions under `event_id`, one per key: `(key, reaction)` of
-/// those that could be added. Each is tracked with the message (it goes,
-/// and is redacted, when the message is); a missing one is logged, and the
-/// caller leaves the screen pending so it is brought in line later.
-async fn add_buttons(
+/// The bot's buttons as its ledger has them (`(key, reaction)`).
+fn buttons_of(had: &[(String, String)]) -> Buttons {
+    Buttons(
+        had.iter()
+            .filter_map(|(key, reaction)| {
+                Some((key.clone(), OwnedEventId::try_from(reaction.as_str()).ok()?))
+            })
+            .collect(),
+    )
+}
+
+/// Buttons `keys` under `event_id` (a check-in notice's 📊), each tracked with
+/// the message.
+async fn place_buttons(
     kk: &Kk,
     room: &Room,
     event_id: &OwnedEventId,
     keys: &[String],
+    key: &SendKey,
     in_session: bool,
-) -> Vec<(String, String)> {
-    let mut added = Vec::new();
-    for key in keys {
-        let id = match reaction::react(room, event_id, key, &SendKey::fresh()).await {
-            Ok(id) => Some(id),
-            // Already there (its redaction still waiting, or a crash kept
-            // it out of the ledger): use that one.
-            Err(error) if is_duplicate(&error) => server_buttons(kk, room, event_id)
-                .await
-                .ok()
-                .and_then(|found| {
-                    found
-                        .into_iter()
-                        .find(|(k, _)| screens::same_key(k, key))
-                        .and_then(|(_, id)| OwnedEventId::try_from(id).ok())
-                }),
-            Err(error) => {
-                tracing::warn!(%error, "Could not add a button");
-                None
-            }
-        };
-        let Some(id) = id else {
-            continue;
-        };
+) {
+    let placed = reaction::seed(room, event_id, keys, key).await;
+    for (_, reaction) in placed.0 {
         let (r, x, e) = (
             room.room_id().to_string(),
-            id.to_string(),
+            reaction.to_string(),
             event_id.to_string(),
         );
         if let Err(error) = kk
@@ -471,9 +529,7 @@ async fn add_buttons(
         {
             tracing::error!(%error, "Could not record a button");
         }
-        added.push((key.clone(), id.to_string()));
     }
-    added
 }
 
 /// The key of a send: the outbox's transaction ID as it is, or a fresh one.
@@ -484,53 +540,24 @@ fn key_of(txn: Option<&TransactionId>) -> SendKey {
     }
 }
 
-/// The homeserver refused a reaction because the same one is already there.
-fn is_duplicate(error: &matrix_sdk::Error) -> bool {
-    matches!(
-        error,
-        matrix_sdk::Error::Http(http)
-            if matches!(http.client_api_error_kind(), Some(ErrorKind::DuplicateAnnotation))
-    )
-}
-
-/// The bot's own reactions under `event`, as the server has them, oldest
-/// first: `(key, reaction event)`.
-async fn server_buttons(
-    kk: &Kk,
-    room: &Room,
-    event: &OwnedEventId,
-) -> Result<Vec<(String, String)>> {
-    let mut opts = RelationsOptions {
-        include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
-        limit: UInt::new(100),
-        ..Default::default()
-    };
-    let mut found: Vec<(u64, String, String)> = Vec::new();
-    loop {
-        let relations = room.relations(event.clone(), opts.clone()).await?;
-        for item in relations.chunk {
-            let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Reaction(
-                SyncReactionEvent::Original(reaction),
-            ))) = item.raw().deserialize()
-            else {
-                continue;
-            };
-            if reaction.sender != kk.bot {
-                continue;
-            }
-            found.push((
-                u64::from(reaction.origin_server_ts.get()),
-                reaction.content.relates_to.key,
-                reaction.event_id.to_string(),
-            ));
-        }
-        match relations.next_batch_token {
-            Some(next) => opts.from = Some(next),
-            None => break,
-        }
-    }
-    found.sort();
-    Ok(found.into_iter().map(|(_, key, id)| (key, id)).collect())
+/// The bot's messages in `room` whose taps are read back after a gap: the
+/// resident's live screen there ([`Screens::tracked`]), and in an authorized
+/// room the entry messages ([`store::tracked_entries`]).
+pub async fn tracked(kk: &Kk, room: &RoomId) -> Vec<OwnedEventId> {
+    let mut tracked = kk.screens.tracked(room).await;
+    let room = room.to_string();
+    let entries = kk
+        .engine
+        .db
+        .run(move |c| store::tracked_entries(c, &room))
+        .await
+        .unwrap_or_default();
+    tracked.extend(
+        entries
+            .into_iter()
+            .filter_map(|id| OwnedEventId::try_from(id).ok()),
+    );
+    tracked
 }
 
 /// One of the bot's own messages in a chat came back through sync: the
@@ -612,27 +639,11 @@ async fn record(kk: &Kk, room: &Room, event_id: &OwnedEventId, in_session: bool)
     }
 }
 
-/// Buttons under a message in a house room (📮 and friends): not tracked,
-/// the bot redacts nothing there.
-async fn seed(room: &Room, event_id: &OwnedEventId, keys: &[String]) {
-    for key in keys {
-        if let Err(error) = reaction::react(room, event_id, key, &SendKey::fresh()).await {
-            tracing::warn!(%error, "Could not add a button");
-        }
-    }
-}
-
-/// Take a tap away again, so the same button can be pressed next time.
-async fn consume(kk: &Kk, room: &Room, reaction: &OwnedEventId) {
-    let allowed = room
-        .power_levels()
-        .await
-        .is_ok_and(|levels| levels.user_can_redact_event_of_other(&kk.bot));
-    if allowed {
-        if let Err(error) = send::redact(room, reaction, None, &SendKey::fresh()).await {
-            tracing::debug!(%error, "Could not clear a tap");
-        }
-    }
+/// Take a tap away again, so the same button can be pressed next time (if
+/// the bot may; handed over twice, it is taken away once).
+async fn consume(room: &Room, tap: &OwnedEventId) {
+    let key = SendKey::new("kummerkasten:consume", Occurrence::id(tap));
+    reaction::consume(room, tap, &key).await;
 }
 
 /// Lost access: drop the conversation, say so, no house data.
@@ -812,7 +823,7 @@ pub async fn on_reaction(
         }
         Err(_) => {
             deliver(kk, room, &resident.mxid, vec![Msg::note(UNSURE)]).await;
-            consume(kk, room, tap).await;
+            consume(room, tap).await;
             return;
         }
     };
@@ -846,7 +857,7 @@ pub async fn on_reaction(
         }
     };
     if pressed {
-        consume(kk, room, tap).await;
+        consume(room, tap).await;
     }
     kk.wake.notify_one();
 }
@@ -1139,7 +1150,7 @@ pub async fn on_entry_reaction(
     if let Err(error) = open_chat_at(kk, sender, at).await {
         tracing::warn!(%error, "Could not open a Kummerkasten chat");
     }
-    consume(kk, room, tap).await;
+    consume(room, tap).await;
 }
 
 /// Post an entry message with its 📮 into an authorized room.
@@ -1218,10 +1229,12 @@ pub async fn post_with_keys_txn(
     )
     .await
     .context("Posting into a house room")?;
-    seed(
+    // Buttons in a house room are not tracked: the bot redacts nothing there.
+    reaction::seed(
         room,
         &event_id,
-        &keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
+        keys,
+        &SendKey::stored(txn.to_owned()).part("buttons"),
     )
     .await;
     let (room_id, id) = (room.room_id().to_string(), event_id.to_string());
@@ -1405,11 +1418,12 @@ pub async fn tell_txn(
         .db
         .run(move |c| checkins::add_message(c, &e, run_id))
         .await;
-    add_buttons(
+    place_buttons(
         kk,
         room,
         &event_id,
         &[screens::START_CHECKIN.to_owned()],
+        &SendKey::stored(txn.to_owned()).part("buttons"),
         false,
     )
     .await;
@@ -1512,11 +1526,9 @@ pub async fn survey_cleanup(kk: &Kk) {
             continue;
         };
         // Also buttons the ledger never knew (from before it tracked them).
-        if let Ok(buttons) = server_buttons(kk, &room, &receipt).await {
-            for (_, reaction) in buttons {
-                if let Ok(reaction) = OwnedEventId::try_from(reaction.as_str()) {
-                    let _ = send::redact(&room, &reaction, None, &SendKey::fresh()).await;
-                }
+        if let Ok(collected) = reaction::collect(&room, &receipt).await {
+            for (_, reaction) in collected.own().0 {
+                let _ = send::redact(&room, &reaction, None, &SendKey::fresh()).await;
             }
         }
     }

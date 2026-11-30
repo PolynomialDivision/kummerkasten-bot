@@ -16,16 +16,23 @@
 //! hours between tries) and never given up: after [`STUCK_AFTER`] tries it
 //! counts as stuck and admins see it in `!kk round`. What isn't needed any
 //! more (a check-in closed meanwhile, no chat) is dropped on purpose, by the
-//! sender, not by the retry count. Once nothing of a batch is left to send,
-//! all its rows are deleted: who was told is kept only while a batch is
-//! going out (the counts on the run stay).
+//! sender, not by the retry count. A row is deleted as soon as it is done
+//! (`forget_done`), and once nothing of a batch is left to send, all its rows
+//! are: who was told is kept only while a batch is going out (the counts on
+//! the run stay).
+//!
+//! Redactions go the same way ([`redaction`]): what the database marked for
+//! redaction becomes a row each (`store::hand_over`), which the shared outbox
+//! sends on its own, apart from the messages: tried again after any failure,
+//! waiting longer each time, never given up while the event may be there,
+//! done when the server says it is gone. Its row is deleted once it is done.
 
 use std::time::Duration;
 
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use mxbot_common::{
-    matrix_sdk::ruma::{OwnedTransactionId, RoomId},
+    matrix_sdk::ruma::{EventId, OwnedTransactionId, RoomId},
     outbox::{
         sqlite::{self as store, SqliteStore},
         Outbox, Outgoing, Policy, Row,
@@ -95,6 +102,24 @@ pub struct Item {
     pub target: String,
     /// The Matrix transaction ID it is sent with, every time (the outbox's).
     pub txn: OwnedTransactionId,
+}
+
+/// The dedup keys of redactions start with this.
+pub const REDACTIONS: &str = "kk:redact:";
+
+/// The reason a redaction gives.
+pub const CLEARED: &str = "🧹 Kummerkasten: cleared";
+
+/// The redaction of `event_id` in `room_id`, as a row of the shared outbox (`None`: not IDs).
+pub fn redaction(room_id: &str, event_id: &str) -> Option<Outgoing> {
+    let room = RoomId::parse(room_id).ok()?;
+    let event = EventId::parse(event_id).ok()?;
+    Some(Outgoing::redaction(
+        format!("{REDACTIONS}{room_id}:{event_id}"),
+        &room,
+        &event,
+        Some(CLEARED),
+    ))
 }
 
 /// The group of a batch's rows in the shared outbox.
@@ -176,20 +201,22 @@ pub fn expand(conn: &Connection, row: i64, targets: &[(String, String)]) -> Resu
 }
 
 /// Messages still waiting (batches not yet expanded too), and how many of them are stuck
-/// (for `!kk round`).
+/// (for `!kk round`). Redactions are not messages (`store::stuck_redactions`).
 pub fn waiting(conn: &Connection) -> Result<(i64, i64)> {
     Ok(conn.query_row(
         "SELECT (SELECT count(*) FROM outbox_batches)
-                + (SELECT count(*) FROM mxbot_outbox WHERE state IN ('pending', 'sending')),
+                + (SELECT count(*) FROM mxbot_outbox WHERE state IN ('pending', 'sending')
+                   AND dedup_key NOT LIKE 'kk:redact:%'),
                 (SELECT coalesce(sum(attempts >= ?1), 0) FROM mxbot_outbox
-                 WHERE state IN ('pending', 'sending'))",
+                 WHERE state IN ('pending', 'sending') AND dedup_key NOT LIKE 'kk:redact:%')",
         [STUCK_AFTER],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
 }
 
 /// The shared outbox on the bot's database (queue `outbox` in the status file): never given
-/// up, the pause after a failed try from a minute doubling up to six hours.
+/// up, the pause after a failed try from a minute doubling up to six hours, nothing kept of a
+/// row once it is done.
 pub fn outbox(db: &Db) -> Outbox<SqliteStore> {
     Outbox::new("outbox", SqliteStore(db.clone())).with_policy(policy())
 }
@@ -199,6 +226,7 @@ pub fn policy() -> Policy {
         backoff: Duration::from_secs(60),
         backoff_max: Duration::from_secs(6 * 3600),
         max_attempts: None,
+        forget_done: true,
         ..Policy::default()
     }
 }
