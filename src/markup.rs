@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mxbot_common::format::{Message, Notify};
+use mxbot_common::format::Message;
 
 /// Test mode (`[kummerkasten] mode = "test"`): every message says so.
 static TEST_MODE: AtomicBool = AtomicBool::new(false);
@@ -109,11 +109,6 @@ pub fn notice(text: &str) -> Message {
     Message::html(plain, html).notice()
 }
 
-/// The edit of the bot's message `original` to `text`: it notifies nobody either.
-pub fn edit(text: &str, original: mxbot_common::matrix_sdk::ruma::OwnedEventId) -> Message {
-    notice(text).edit(&original, Notify::Nobody)
-}
-
 fn with_banner(text: &str) -> String {
     format!("{TEST_BANNER}\n\n{text}")
 }
@@ -171,7 +166,8 @@ mod tests {
                           "formatted_body": "📮 <strong>Ready</strong><br><em>soon</em>",
                           "m.mentions": {}});
         assert_eq!(sent(notice("📮 **Ready**\n*soon*")), body);
-        let original = "$screen:example.org".try_into().unwrap();
+        let original: mxbot_common::matrix_sdk::ruma::OwnedEventId =
+            "$screen:example.org".try_into().unwrap();
         let mut edit_json = json!({"msgtype": "m.notice", "body": "* 📮 Ready\nsoon",
                                    "format": "org.matrix.custom.html",
                                    "formatted_body": "* 📮 <strong>Ready</strong><br><em>soon</em>",
@@ -179,7 +175,10 @@ mod tests {
         edit_json["m.new_content"] = body;
         edit_json["m.relates_to"] =
             json!({"rel_type": "m.replace", "event_id": "$screen:example.org"});
-        assert_eq!(sent(edit("📮 **Ready**\n*soon*", original)), edit_json);
+        // as live sends the edit of a notice (`dm::edit_notice`): pinging nobody
+        let edit =
+            notice("📮 **Ready**\n*soon*").edit(&original, mxbot_common::format::Notify::Nobody);
+        assert_eq!(sent(edit), edit_json);
     }
 
     #[test]

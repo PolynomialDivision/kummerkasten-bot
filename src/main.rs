@@ -203,6 +203,7 @@ async fn main() -> Result<()> {
         calendar: Arc::new(std::sync::Mutex::new(calendar_status)),
         screens,
         chats,
+        edits: dm::edits(&bot.client),
     };
 
     inbound(&bot, &kk).await?.start().await?;

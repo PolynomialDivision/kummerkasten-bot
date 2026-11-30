@@ -222,6 +222,7 @@ async fn bench(her_chat_encrypted: bool) -> Bench {
         bot: bot.user_id.clone(),
         screens: dm::screens(&bot.client, &engine, &wake),
         chats: dm::chats(&bot.client, bot.privacy(), &engine.db),
+        edits: dm::edits(&bot.client),
         engine,
         settings,
         rooms: DynamicRooms::new([room(HOUSE).to_owned()]),

@@ -77,6 +77,9 @@ pub struct Kk {
     pub screens: Screens,
     /// The residents' chats: mxbot-common's register over `residents` ([`chats`]).
     pub chats: Chats<Residents>,
+    /// Edits of what the bot posted in house rooms (summaries amended by an update):
+    /// through live, in memory ([`edit_notice`]).
+    pub edits: Live<live::Given, MemoryStore>,
 }
 
 /// The residents' chats as the bot keeps them, in `residents` (`dm_room_id`, `dm_joined`):
@@ -1303,12 +1306,24 @@ pub async fn post_with_keys_txn(
     Ok(event_id)
 }
 
-/// Change a message the bot posted in a house room, in place.
-pub async fn edit_notice(room: &Room, event_id: &str, text: &str) -> Result<()> {
+/// Who edits what the bot posted in house rooms ([`edit_notice`]).
+pub fn edits(client: &Client) -> Live<live::Given, MemoryStore> {
+    Live::given("notice edits", client.clone())
+}
+
+/// Change a message the bot posted in a house room, in place: through live (in order, and
+/// not to the text it shows already), a quiet notice as before.
+pub async fn edit_notice(kk: &Kk, room: &Room, event_id: &str, text: &str) -> Result<()> {
     let original = OwnedEventId::try_from(event_id).context("not an event ID")?;
-    let edit = markup::edit(text, original);
-    send::post(room, &edit, &SendKey::fresh()).await?;
-    Ok(())
+    let at = vec![(
+        room.room_id().to_owned(),
+        original.clone(),
+        View::new(markup::notice(text)),
+    )];
+    match kk.edits.edit_to(original.as_str(), at).await?.as_slice() {
+        [(_, live::Edited::Out)] => Ok(()),
+        other => anyhow::bail!("the edit did not go out: {other:?}"),
+    }
 }
 
 /// The homeserver as [`reconcile`] needs it. `only`: just this user

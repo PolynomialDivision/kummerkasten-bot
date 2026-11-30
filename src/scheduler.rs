@@ -598,7 +598,7 @@ async fn send_item(kk: &Kk, item: &outbox::Item) -> dm::Told {
         })
         .await;
     for (event, amended) in amend.unwrap_or_default() {
-        if let Err(error) = dm::edit_notice(&room, &event, &amended).await {
+        if let Err(error) = dm::edit_notice(kk, &room, &event, &amended).await {
             tracing::debug!(%error, "Could not update a posted summary");
         }
     }

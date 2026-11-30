@@ -145,6 +145,7 @@ impl Setup {
             client: self.client.clone(),
             bot: user_id!("@kk:example.org").to_owned(),
             screens: dm::screens(&self.client, &engine, &wake),
+            edits: dm::edits(&self.client),
             chats: dm::chats(
                 &self.client,
                 mxbot_common::private::Verdicts::new(),
@@ -452,6 +453,25 @@ async fn an_update_amends_the_summary_in_place() {
     // nothing more on the next round
     round(&kk).await;
     assert_eq!(s.sends.messages().len(), 3);
+}
+
+/// The same amendment twice (the same update handed over again): one edit (before: two).
+#[tokio::test]
+async fn the_same_amendment_twice_is_one_edit() {
+    let s = Setup::new().await;
+    let kk = s.kk(s.db().await).await;
+    let house = s.client.get_room(&RoomId::parse(HOUSE).unwrap()).unwrap();
+    for _ in 0..2 {
+        dm::edit_notice(&kk, &house, "$summary:example.org", "📅 Moved")
+            .await
+            .unwrap();
+    }
+    let edits = s.sends.messages();
+    assert_eq!(edits.len(), 1, "{edits:#?}");
+    assert_eq!(
+        edits[0].2["m.relates_to"]["event_id"],
+        "$summary:example.org"
+    );
 }
 
 // ── The old outbox's rows, taken over ──────────────────────────────────────
