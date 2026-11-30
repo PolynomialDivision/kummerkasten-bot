@@ -126,6 +126,16 @@ async fn in_the_house(server: &Homeserver, who: &str) {
 /// chat of a resident from another server (invited, not joined yet) and an admin's direct
 /// chat, receiving as `main` does. Alice and the far resident are in the house; Bob is not.
 async fn kummerkasten_bot() -> Bench {
+    bench(true).await
+}
+
+/// [`kummerkasten_bot`], Alice's chat in the clear as the bot's store knows it (the server's
+/// `/state` still says encrypted), so what the bot sends there can be read.
+async fn kummerkasten_bot_reading_her_chat() -> Bench {
+    bench(false).await
+}
+
+async fn bench(her_chat_encrypted: bool) -> Bench {
     let server = Homeserver::new().await;
     let dir = tempfile::tempdir().unwrap();
     let bot = server
@@ -141,7 +151,32 @@ async fn kummerkasten_bot() -> Bench {
     server.join(&bot, room(OTHER)).await;
     server.join(&bot, room(CHAT)).await;
     server.join(&bot, room(FAR_CHAT)).await;
-    encrypted_room(&server, &bot, CHAT).await;
+    if her_chat_encrypted {
+        encrypted_room(&server, &bot, CHAT).await;
+    } else {
+        // her chat as the bot makes it: the bot may redact what she sends
+        let state = |json: serde_json::Value| {
+            Raw::<AnySyncTimelineEvent>::from_json(serde_json::value::to_raw_value(&json).unwrap())
+        };
+        sync_timeline(
+            server.server(),
+            &bot.client,
+            room(CHAT),
+            vec![
+                state(
+                    json!({"type": "m.room.create", "state_key": "", "sender": BOT_USER,
+                             "event_id": "$create", "origin_server_ts": 0,
+                             "content": {"creator": BOT_USER, "room_version": "10"}}),
+                ),
+                state(
+                    json!({"type": "m.room.power_levels", "state_key": "", "sender": BOT_USER,
+                             "event_id": "$power", "origin_server_ts": 0,
+                             "content": {"users": {BOT_USER: 100}, "redact": 50}}),
+                ),
+            ],
+        )
+        .await;
+    }
     encrypted_room(&server, &bot, FAR_CHAT).await;
     server.admin_dm(&bot, room(ADMIN_DM), user(ADMIN)).await;
     server.accept_sends().await;
@@ -779,4 +814,347 @@ async fn a_tap_on_her_screen_in_a_sync_gap_moves_her_on_once_and_is_kept_as_an_i
     assert_eq!(tracked(CHAT).await.unwrap(), [bench.screen().await.0]);
     assert_eq!(tracked(HOUSE).await.unwrap().len(), 1);
     assert!(tracked(OTHER).await.unwrap().is_empty());
+}
+
+// ── Her screen: edited in place, posted anew, its buttons, the tap, a restart ──────────────
+
+impl Bench {
+    /// Alice's live screen's buttons with their reaction events, as the bot keeps them.
+    async fn buttons_with_ids(&self) -> Vec<(String, String)> {
+        let (_, screen) = self.kk.engine.screen_event(ALICE).await.unwrap().unwrap();
+        self.kk
+            .engine
+            .db
+            .run(move |c| store::screen_buttons(c, CHAT, &screen))
+            .await
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    fn her_chat(&self) -> mxbot_common::matrix_sdk::Room {
+        self.bot.client.get_room(room(CHAT)).unwrap()
+    }
+
+    /// What the bot sent into Alice's chat since the last look, as it is sent: `post <first
+    /// line>`, `edit <target> <first line of the new text>`, `react <key> on <target>`,
+    /// `redact <target>`.
+    async fn in_her_chat(&self) -> Vec<Sent> {
+        let all = self.server.sent().await;
+        let mut looked = self.looked.lock().unwrap();
+        let new = all[*looked..]
+            .iter()
+            .filter(|sent| sent.room == CHAT)
+            .cloned()
+            .collect();
+        *looked = all.len();
+        new
+    }
+
+    async fn lines_in_her_chat(&self) -> Vec<String> {
+        self.in_her_chat().await.iter().map(line).collect()
+    }
+
+    /// Alice taps `key` on `event` (as clients send it: in the clear).
+    async fn tap(&self, event: &str, key: &str, tap: &str) {
+        self.deliver(
+            CHAT,
+            vec![from(CHAT, ALICE)
+                .reaction(id(event), key)
+                .event_id(OwnedEventId::try_from(tap).unwrap())
+                .into_raw_sync()],
+        )
+        .await;
+    }
+}
+
+fn line(sent: &Sent) -> String {
+    match sent.event_type.as_str() {
+        "m.room.message" if sent.rel_type() == Some("m.replace") => format!(
+            "edit {} {}",
+            sent.relates_to().unwrap_or_default(),
+            sent.content["m.new_content"]["body"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or_default()
+        ),
+        "m.room.message" => format!("post {}", sent.first_line()),
+        "m.reaction" => format!(
+            "react {} on {}",
+            sent.key().unwrap_or_default(),
+            sent.relates_to().unwrap_or_default()
+        ),
+        "m.room.redaction" => format!("redact {}", sent.redacts().unwrap_or_default()),
+        other => other.to_owned(),
+    }
+}
+
+/// The clock's round that redacts what was marked for it.
+async fn redaction_round(kk: &Kk) {
+    crate::scheduler::redact_marked(kk).await;
+}
+
+/// Every redaction that waits after a failure may be tried again now.
+async fn redactions_due(kk: &Kk) {
+    kk.engine
+        .db
+        .run(|c| {
+            c.execute("UPDATE dm_events SET retry_at = NULL", [])?;
+            c.execute("UPDATE mxbot_outbox SET next_try_at = 0", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// The bot as it is after a restart: the same database and store, nothing in memory.
+async fn restarted(bench: &Bench) -> Kk {
+    Kk {
+        engine: Engine::new(
+            bench.kk.engine.db.clone(),
+            Secrets::from_master(&[7; 32]),
+            plenums::tests::zone(),
+        ),
+        ..bench.kk.clone()
+    }
+}
+
+/// A tap on her screen: the screen is edited in place, quietly; the buttons that still fit
+/// (a common start) stay, the others are taken away and the new ones added after them; then
+/// her tap is taken away, so the same button works again.
+#[tokio::test]
+async fn a_tap_edits_her_screen_in_place_brings_its_buttons_in_line_and_takes_the_tap_away() {
+    let bench = kummerkasten_bot_reading_her_chat().await;
+    let (screen, _) = bench.screen().await;
+    let before = bench.buttons_with_ids().await;
+    // 🔐 Privacy: a short screen, edited in place
+    assert!(before.iter().any(|(k, _)| k == "🔐"), "{before:?}");
+    bench.tap(&screen, "🔐", "$tap").await;
+
+    let (now, keys) = bench.screen().await;
+    assert_eq!(now, screen, "the same message");
+    let after = bench.buttons_with_ids().await;
+    let kept = before
+        .iter()
+        .zip(&keys)
+        .take_while(|((had, _), want)| had == *want)
+        .count();
+    assert_eq!(after[..kept], before[..kept], "the buttons that fit stay");
+    let sent = bench.in_her_chat().await;
+    let lines: Vec<String> = sent.iter().map(line).collect();
+    assert!(
+        lines[0].starts_with(&format!("edit {screen} ")),
+        "{lines:?}"
+    );
+    let mut want = vec![lines[0].clone()];
+    want.extend(before[kept..].iter().map(|(_, r)| format!("redact {r}")));
+    want.extend(
+        keys[kept..]
+            .iter()
+            .map(|k| format!("react {k} on {screen}")),
+    );
+    want.push("redact $tap".to_owned());
+    assert_eq!(lines, want);
+    assert!(
+        keys.len() > kept,
+        "the step has buttons of its own: {keys:?}"
+    );
+    // quiet: a notice that mentions nobody
+    assert_eq!(sent[0].content["m.mentions"], json!({}));
+    assert_eq!(sent[0].content["m.new_content"]["msgtype"], "m.notice");
+    assert_eq!(sent[0].content["m.new_content"]["m.mentions"], json!({}));
+}
+
+/// Something said below her screen (a note, a receipt, her text): the next step comes as a
+/// fresh screen with its buttons, and the old screen goes with its buttons at the clock's
+/// next round; the note stays.
+#[tokio::test]
+async fn after_something_below_her_screen_a_tap_brings_a_fresh_one_and_the_old_one_goes() {
+    let bench = kummerkasten_bot_reading_her_chat().await;
+    let (screen, _) = bench.screen().await;
+    let old = bench.buttons_with_ids().await;
+    dm::deliver(
+        &bench.kk,
+        &bench.her_chat(),
+        ALICE,
+        vec![crate::engine::Msg::note("📝 Something in between")],
+    )
+    .await;
+    assert_eq!(
+        bench.lines_in_her_chat().await,
+        ["post 📝 Something in between"]
+    );
+    bench.tap(&screen, &old[0].0, "$tap").await;
+
+    let (fresh, keys) = bench.screen().await;
+    assert_ne!(fresh, screen, "a fresh screen");
+    let lines = bench.lines_in_her_chat().await;
+    assert!(lines[0].starts_with("post "), "{lines:?}");
+    let mut want = vec![lines[0].clone()];
+    want.extend(keys.iter().map(|k| format!("react {k} on {fresh}")));
+    want.push("redact $tap".to_owned());
+    assert_eq!(lines, want);
+
+    redaction_round(&bench.kk).await;
+    let sent = bench.in_her_chat().await;
+    let mut gone: Vec<String> = sent.iter().map(line).collect();
+    gone.sort();
+    let mut want = vec![format!("redact {screen}")];
+    want.extend(old.iter().map(|(_, r)| format!("redact {r}")));
+    want.sort();
+    assert_eq!(gone, want, "the old screen with its buttons, not the note");
+    assert!(sent
+        .iter()
+        .all(|s| s.content["reason"] == "🧹 Kummerkasten: cleared"));
+    redaction_round(&bench.kk).await;
+    assert_eq!(bench.lines_in_her_chat().await, Vec::<String>::new());
+    assert_eq!(outbox_rows(&bench.kk).await, 0, "nothing of it is kept");
+}
+
+/// Rows in the bot's outbox table, of any kind and state.
+async fn outbox_rows(kk: &Kk) -> i64 {
+    kk.engine
+        .db
+        .run(|c| Ok(c.query_row("SELECT count(*) FROM mxbot_outbox", [], |r| r.get(0))?))
+        .await
+        .unwrap()
+}
+
+/// A screen sent as the first message of an outbox row's send (a check-in in survey-only
+/// mode) goes with that row's transaction ID, so a retry after a crash is the same event;
+/// nothing of it stays in the outbox table.
+#[tokio::test]
+async fn a_fresh_screen_sent_for_an_outbox_row_goes_with_its_transaction_id() {
+    let bench = kummerkasten_bot_reading_her_chat().await;
+    dm::deliver(
+        &bench.kk,
+        &bench.her_chat(),
+        ALICE,
+        vec![crate::engine::Msg::note("📝 Something in between")],
+    )
+    .await;
+    bench.in_her_chat().await;
+    let who = crate::engine::Who {
+        mxid: ALICE.to_owned(),
+        rooms: vec![HOUSE.to_owned()],
+    };
+    let screen = bench
+        .kk
+        .engine
+        .current_screen(&who, CHAT, Utc::now(), chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    let txn = mxbot_common::matrix_sdk::ruma::TransactionId::new();
+    let before = bench
+        .server
+        .requests_to("/send/m.room.message/")
+        .await
+        .len();
+    assert!(dm::deliver_txn(&bench.kk, &bench.her_chat(), ALICE, screen, Some(&txn)).await);
+    let posts = bench.server.requests_to("/send/m.room.message/").await;
+    assert_eq!(posts.len(), before + 1);
+    assert!(
+        posts[before].url.path().ends_with(&format!("/{txn}")),
+        "{}",
+        posts[before].url
+    );
+    assert!(bench.lines_in_her_chat().await[0].starts_with("post "));
+    assert_eq!(outbox_rows(&bench.kk).await, 0);
+}
+
+/// The bot restarts while her screen is up: her next tap edits the same message.
+#[tokio::test]
+async fn after_a_restart_her_next_tap_edits_the_same_screen() {
+    let bench = kummerkasten_bot_reading_her_chat().await;
+    let (screen, _) = bench.screen().await;
+    bench.tap(&screen, "🔐", "$tap").await;
+    let lines = bench.lines_in_her_chat().await;
+    assert!(
+        lines[0].starts_with(&format!("edit {screen} ")),
+        "{lines:?}"
+    );
+    // the edit comes back through the sync: the step is in sight
+    bench
+        .deliver(
+            CHAT,
+            vec![from(CHAT, BOT_USER)
+                .text_msg("* step")
+                .edit(
+                    id(&screen),
+                    RoomMessageEventContentWithoutRelation::text_plain("step"),
+                )
+                .event_id(event_id!("$echo"))
+                .into_raw_sync()],
+        )
+        .await;
+
+    let kk = restarted(&bench).await;
+    let (_, keys) = bench.screen().await;
+    dm::on_reaction(
+        &kk,
+        &bench.her_chat(),
+        user(ALICE),
+        &OwnedEventId::try_from("$tap-after").unwrap(),
+        &mxbot_common::dispatch::Reaction {
+            target: OwnedEventId::try_from(screen.as_str()).unwrap(),
+            key: keys[0].clone(),
+        },
+    )
+    .await;
+    let lines = bench.lines_in_her_chat().await;
+    assert!(
+        lines[0].starts_with(&format!("edit {screen} ")),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.starts_with("post")), "{lines:?}");
+    assert_eq!(lines.last().unwrap(), "redact $tap-after");
+    assert_eq!(bench.screen().await.0, screen);
+}
+
+/// A redaction the server refuses is tried again later; the others in her chat go
+/// meanwhile, and once it went nothing is tried any more.
+#[tokio::test]
+async fn a_redaction_that_fails_is_tried_again_later_and_the_others_go_meanwhile() {
+    let bench = kummerkasten_bot_reading_her_chat().await;
+    let (screen, _) = bench.screen().await;
+    let old = bench.buttons_with_ids().await;
+    dm::deliver(
+        &bench.kk,
+        &bench.her_chat(),
+        ALICE,
+        vec![crate::engine::Msg::note("📝 Something in between")],
+    )
+    .await;
+    bench.tap(&screen, &old[0].0, "$tap").await;
+    bench.in_her_chat().await;
+    // the server refuses the first redaction once
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path_regex(r"/redact/"))
+        .respond_with(mxbot_common::testing::matrix_error(403, "M_FORBIDDEN"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+
+    redaction_round(&bench.kk).await;
+    let first = bench.lines_in_her_chat().await;
+    let mut tried = first.clone();
+    tried.sort();
+    let mut want = vec![format!("redact {screen}")];
+    want.extend(old.iter().map(|(_, r)| format!("redact {r}")));
+    want.sort();
+    assert_eq!(tried, want, "each tried once");
+    redaction_round(&bench.kk).await;
+    assert_eq!(
+        bench.lines_in_her_chat().await,
+        Vec::<String>::new(),
+        "the refused one waits"
+    );
+    redactions_due(&bench.kk).await;
+    redaction_round(&bench.kk).await;
+    assert_eq!(bench.lines_in_her_chat().await, [first[0].clone()]);
+    redactions_due(&bench.kk).await;
+    redaction_round(&bench.kk).await;
+    assert_eq!(bench.lines_in_her_chat().await, Vec::<String>::new());
 }

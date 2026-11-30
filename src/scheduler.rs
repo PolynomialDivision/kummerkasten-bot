@@ -626,7 +626,7 @@ fn room_of(kk: &Kk, room_id: &str) -> Option<mxbot_common::matrix_sdk::Room> {
 
 /// Redact what the database marked, then forget it. Something that keeps
 /// failing is given up after a few tries (and logged, without content).
-async fn redact_marked(kk: &Kk) {
+pub(crate) async fn redact_marked(kk: &Kk) {
     loop {
         let batch = match kk.engine.db.run(|c| store::doomed(c, 50)).await {
             Ok(batch) if !batch.is_empty() => batch,
