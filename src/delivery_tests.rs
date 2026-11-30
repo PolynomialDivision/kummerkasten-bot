@@ -639,3 +639,72 @@ async fn the_old_outbox_is_taken_over_each_open_message_sent_once_with_its_trans
     round(&kk).await;
     assert_eq!(s.sends.messages().len(), count);
 }
+
+// ── The clock ───────────────────────────────────────────────────────────────
+
+/// Until `done` holds, at most five seconds (the clock's own pause is a minute).
+async fn within_seconds(done: impl Fn() -> bool) -> bool {
+    for _ in 0..50 {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    done()
+}
+
+/// The clock as `main` runs it: a round at its start (what waited while the bot was down goes
+/// out then), a round as soon as a handler wakes it (not only every minute), and after a
+/// restart nothing that went out goes again. The plenums count as announced, so only what the
+/// test queues is sent.
+#[tokio::test]
+async fn the_clock_runs_at_its_start_and_when_woken_and_sends_nothing_twice() {
+    let s = Setup::new().await;
+    let db = s.db().await;
+    db.run(|c| {
+        c.execute(
+            "UPDATE plenums SET announced_at = ?1",
+            [crate::time::now_text()],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let plenum = next_plenum(&db).await;
+    queue_summary(&db, plenum).await;
+    let kk = s.kk(db.clone()).await;
+    let alive = mxbot_common::supervise::report("kummerkasten clock under test");
+    let clock = tokio::spawn(crate::scheduler::run(kk.clone(), alive.clone()));
+    assert!(
+        within_seconds(|| s.sends.messages().len() == 1).await,
+        "{:#?}",
+        s.sends.messages()
+    );
+    // An update a handler queued, and woke the clock for.
+    queue_moved(&db, plenum).await;
+    kk.wake.notify_one();
+    assert!(
+        within_seconds(|| s.sends.messages().len() > 1).await,
+        "woken, not after a minute"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent = s.sends.messages().len();
+    assert_eq!(waiting(&db).await, (0, 0));
+    clock.abort();
+    let task = mxbot_common::supervise::snapshot()
+        .into_iter()
+        .find(|t| t.name == alive.name())
+        .unwrap();
+    assert_eq!(task.expected, Some(Duration::from_secs(60)));
+    assert_eq!(task.next_due, None);
+    assert!(task.ok_total >= 2);
+
+    // A restart: a round at once, nothing again.
+    drop(kk);
+    let kk = s.kk(db.clone()).await;
+    restart(&kk).await;
+    let clock = tokio::spawn(crate::scheduler::run(kk.clone(), alive.clone()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    clock.abort();
+    assert_eq!(s.sends.messages().len(), sent);
+}
