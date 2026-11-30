@@ -1150,7 +1150,8 @@ pub async fn open_chat_at(kk: &Kk, user: &UserId, at: Option<MenuItem>) -> Resul
             kk.wake.notify_one();
             Ok(Opened::Existing)
         }
-        private::Opened::Reinvited(_) => Ok(Opened::Invited),
+        // (a chat that waits for them: only for a bot that keeps no chats)
+        private::Opened::Reinvited(_) | private::Opened::Waiting(_) => Ok(Opened::Invited),
         private::Opened::Created(_) => {
             tracing::info!("Opened a Kummerkasten chat");
             Ok(Opened::Invited)
