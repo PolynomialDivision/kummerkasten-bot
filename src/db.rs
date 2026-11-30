@@ -262,7 +262,7 @@ mod tests {
                  VALUES (1, ?1, ?2, ?2, 'scheduled', '2026-10-14T10:00:00Z')",
                 rusqlite::params![
                     crate::time::date_text(d),
-                    crate::time::to_text(zone().at(d, seven))
+                    crate::time::to_text(zone().at(d.and_time(seven)))
                 ],
             )
             .unwrap();
@@ -326,9 +326,9 @@ mod tests {
             .map(|d| Occurrence {
                 id: format!("house#{d}"),
                 starts_at: if d == day(2026, 11, 15) {
-                    zone().at(d, chrono::NaiveTime::from_hms_opt(19, 30, 0).unwrap())
+                    zone().at(d.and_time(chrono::NaiveTime::from_hms_opt(19, 30, 0).unwrap()))
                 } else {
-                    zone().at(d, seven)
+                    zone().at(d.and_time(seven))
                 },
             })
             .chain([Occurrence {
@@ -391,8 +391,7 @@ mod tests {
         assert_eq!(
             moved.starts_at,
             zone().at(
-                day(2026, 11, 15),
-                chrono::NaiveTime::from_hms_opt(19, 30, 0).unwrap()
+                day(2026, 11, 15).and_time(chrono::NaiveTime::from_hms_opt(19, 30, 0).unwrap())
             )
         );
         assert_eq!(moved.original_starts_at, at(2026, 11, 15, 19));

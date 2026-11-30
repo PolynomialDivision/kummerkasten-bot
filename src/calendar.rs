@@ -61,7 +61,7 @@ pub fn occurrences(
             }
             found.push(Occurrence {
                 id: e.key,
-                starts_at: zone.at(e.starts_at.date(), e.starts_at.time()),
+                starts_at: zone.at(e.starts_at),
             });
         }
     }

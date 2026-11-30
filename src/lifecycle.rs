@@ -12,6 +12,7 @@
 //! The Matrix side (redacting, posting the fresh menus) runs afterwards from
 //! that state (`jobs`), so a crash in between loses nothing.
 
+use crate::time::Days as _;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveTime, Utc};
 use rusqlite::{params, Connection};

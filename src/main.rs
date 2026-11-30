@@ -92,7 +92,7 @@ async fn main() -> Result<()> {
     mxbot_common::logging::init("kummerkasten_bot");
     config::check_security(&config.security)?;
     config::check_kummerkasten(&config.kummerkasten, &config.security)?;
-    let zone = time::Zone::parse(&config.kummerkasten.timezone)?;
+    let zone = time::Zone::or_env(config.kummerkasten.timezone)?;
     let mode = config.kummerkasten.mode;
     let test = mode == config::Mode::Test;
     let survey = config.kummerkasten.ui == config::Ui::Survey;

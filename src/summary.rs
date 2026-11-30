@@ -11,6 +11,7 @@
 //! by more than [`plenums::FRESH_SUMMARY_AFTER`] also clears `announced_at`,
 //! so the new date gets its own summary.
 
+use crate::time::Days as _;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};

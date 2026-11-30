@@ -25,6 +25,7 @@
 //! passed is *awaiting completion*, not completed: only an admin (or the
 //! explicit auto-complete policy) completes it.
 
+use crate::time::Days as _;
 use std::collections::HashSet;
 
 use anyhow::Result;
@@ -188,7 +189,7 @@ pub fn window(zone: Zone, now: DateTime<Utc>) -> (NaiveDate, NaiveDate) {
 
 /// The end of [`window`]: rows from then on are out of view, not gone.
 pub fn window_end(zone: Zone, now: DateTime<Utc>) -> DateTime<Utc> {
-    zone.at(window(zone, now).1 + Duration::days(1), NaiveTime::MIN)
+    zone.at((window(zone, now).1 + Duration::days(1)).and_time(NaiveTime::MIN))
 }
 
 /// What one read of the calendar changed.
@@ -598,14 +599,13 @@ pub(crate) mod tests {
     use chrono::{Datelike, Weekday};
 
     pub fn zone() -> Zone {
-        Zone::parse("Europe/Berlin").unwrap()
+        Zone::DEFAULT
     }
 
     pub fn at(y: i32, m: u32, d: u32, h: u32) -> DateTime<Utc> {
-        zone().at(
-            NaiveDate::from_ymd_opt(y, m, d).unwrap(),
-            NaiveTime::from_hms_opt(h, 0, 0).unwrap(),
-        )
+        zone().at(NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_time(NaiveTime::from_hms_opt(h, 0, 0).unwrap()))
     }
 
     pub fn day(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -629,7 +629,7 @@ pub(crate) mod tests {
             .into_iter()
             .map(|d| Occurrence {
                 id: format!("house-{d}"),
-                starts_at: zone().at(d, NaiveTime::from_hms_opt(19, 0, 0).unwrap()),
+                starts_at: zone().at(d.and_time(NaiveTime::from_hms_opt(19, 0, 0).unwrap())),
             })
             .collect()
     }
@@ -1000,7 +1000,7 @@ pub(crate) mod tests {
                  VALUES (1, ?1, ?2, ?2, 'then')",
                 params![
                     time::date_text(d),
-                    time::to_text(zone().at(d, NaiveTime::from_hms_opt(19, 0, 0).unwrap()))
+                    time::to_text(zone().at(d.and_time(NaiveTime::from_hms_opt(19, 0, 0).unwrap())))
                 ],
             )
             .unwrap();

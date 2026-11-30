@@ -417,6 +417,7 @@ pub fn previous_plenums(conn: &Connection, limit: usize) -> Result<Vec<(i64, Str
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::time::Days as _;
     use crate::{
         checkins::{self, tests::started, Answer, StartOptions},
         lifecycle,

@@ -1,6 +1,7 @@
 //! `!kk ideas …`, `!kk measure …`, `!kk summary …`: M3's admin side,
 //! from an admin's verified chat.
 
+use crate::time::Days as _;
 use anyhow::{Context, Result};
 use chrono::Utc;
 

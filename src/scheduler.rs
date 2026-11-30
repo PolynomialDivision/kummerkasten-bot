@@ -15,7 +15,7 @@
 
 use std::{sync::Mutex, time::Duration};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use mxbot_common::{
     matrix_sdk::{
         ruma::{OwnedRoomId, OwnedUserId},
@@ -23,6 +23,7 @@ use mxbot_common::{
     },
     outbox::{Row, Sender, Sent},
     private::Privacy,
+    schedule::{self, Rounds},
     send::Retry,
     status,
     supervise::Alive,
@@ -40,24 +41,36 @@ const TICK: Duration = Duration::from_secs(60);
 /// round may send and redact a lot (a cleared chat), so well above a minute.
 pub const STALLED_AFTER: Duration = Duration::from_secs(15 * 60);
 
+/// The clock for the rest of the bot's life, on the shared schedule's loop
+/// (`mxbot_common::schedule::drive_notified`): a round every minute, and at once when a
+/// handler wakes it (`kk.wake`). Its deadlines are the database's, not wall-clock slots: the
+/// status file shows it as before (ticking, every minute, a result per round).
 pub async fn run(kk: Kk, alive: Alive) {
     alive.expect_every(TICK);
-    loop {
-        alive.tick();
+    let wake = kk.wake.clone();
+    schedule::drive_notified(Clock { kk, alive }, None, TICK, wake).await
+}
+
+/// One round of every clock.
+struct Clock {
+    kk: Kk,
+    alive: Alive,
+}
+
+impl Rounds for Clock {
+    async fn round(&mut self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.alive.tick();
         // A panic in a tick ends the bot (panic = "abort", Cargo.toml) and
         // Docker restarts it; a tick that hangs stops the ticks above and the
         // container turns unhealthy. Either way the clock does not stop
         // unnoticed (notices, reminders, closing, redactions).
-        tick(&kk).await;
+        tick(&self.kk).await;
         match take_failure() {
-            None => alive.ok(),
-            Some(reason) => alive.failed(reason),
+            None => self.alive.ok(),
+            Some(reason) => self.alive.failed(reason),
         }
-        report_outbox(&kk).await;
-        tokio::select! {
-            _ = tokio::time::sleep(TICK) => {}
-            _ = kk.wake.notified() => {}
-        }
+        report_outbox(&self.kk).await;
+        Some(now + TICK)
     }
 }
 

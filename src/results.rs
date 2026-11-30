@@ -6,6 +6,7 @@
 //! Wording rule: series and measures are shown side by side on a timeline,
 //! never connected by "because", "led to" or the like.
 
+use crate::time::Days as _;
 use anyhow::Result;
 use chrono::NaiveDate;
 use rusqlite::Connection;

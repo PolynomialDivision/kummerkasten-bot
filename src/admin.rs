@@ -1,6 +1,7 @@
 //! `!kk …`: admin commands, only reachable from an admin's verified,
 //! encrypted direct chat (`mxbot_common::admin::Dispatch::AdminDm`).
 
+use crate::time::Days as _;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use mxbot_common::matrix_sdk::{

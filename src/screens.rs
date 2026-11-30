@@ -5,6 +5,7 @@
 //! Lists use their own emojis when those are distinct, numbers otherwise
 //! (🍳 Kitchen 1–4), and typing the number works too.
 
+use crate::time::Days as _;
 use chrono::{DateTime, NaiveDate, Utc};
 use mxbot_common::reaction;
 

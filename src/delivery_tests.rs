@@ -687,24 +687,32 @@ async fn the_clock_runs_at_its_start_and_when_woken_and_sends_nothing_twice() {
         within_seconds(|| s.sends.messages().len() > 1).await,
         "woken, not after a minute"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // the round that sent it is over (it ends with its result in the status file; other tests
+    // running at the same time may note a failure into it, so any result counts)
+    let task = || {
+        mxbot_common::supervise::snapshot()
+            .into_iter()
+            .find(|t| t.name == alive.name())
+            .unwrap()
+    };
+    let rounds = || {
+        let task = task();
+        task.ok_total + task.failed_total
+    };
+    assert!(within_seconds(|| rounds() >= 2).await);
     let sent = s.sends.messages().len();
     assert_eq!(waiting(&db).await, (0, 0));
     clock.abort();
-    let task = mxbot_common::supervise::snapshot()
-        .into_iter()
-        .find(|t| t.name == alive.name())
-        .unwrap();
-    assert_eq!(task.expected, Some(Duration::from_secs(60)));
-    assert_eq!(task.next_due, None);
-    assert!(task.ok_total >= 2);
+    assert_eq!(task().expected, Some(Duration::from_secs(60)));
+    assert_eq!(task().next_due, None);
 
     // A restart: a round at once, nothing again.
     drop(kk);
     let kk = s.kk(db.clone()).await;
     restart(&kk).await;
+    let before = rounds();
     let clock = tokio::spawn(crate::scheduler::run(kk.clone(), alive.clone()));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(within_seconds(|| rounds() > before).await);
     clock.abort();
     assert_eq!(s.sends.messages().len(), sent);
 }

@@ -14,6 +14,7 @@
 //! * an idea shared along with feedback or an answer is created in the same
 //!   transaction but linked to neither (and has no author).
 
+use crate::time::Days as _;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},

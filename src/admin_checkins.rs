@@ -1,6 +1,7 @@
 //! `!kk survey …`, `!kk metric …`, `!kk checkin …`: editing check-in
 //! templates and starting check-ins, from an admin's verified chat.
 
+use crate::time::Days as _;
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -884,7 +885,7 @@ async fn plan_start(kk: &Kk, actor: &str, key: &str, rest: &[&str]) -> Result<St
                     }
                     None => chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
                 };
-                opts.opens = Some(zone.at(date, at));
+                opts.opens = Some(zone.at(date.and_time(at)));
                 i += 1;
             }
             "closes" => {
@@ -896,7 +897,7 @@ async fn plan_start(kk: &Kk, actor: &str, key: &str, rest: &[&str]) -> Result<St
                     }
                     None => chrono::NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
                 };
-                opts.deadline = checkins::Deadline::Fixed(zone.at(date, at));
+                opts.deadline = checkins::Deadline::Fixed(zone.at(date.and_time(at)));
                 i += 1;
             }
             "no-reminder" => opts.reminder = false,

@@ -3,11 +3,7 @@
 //! [`Zone`] instead of being looked up in many places.
 
 use anyhow::{Context, Result};
-use chrono::{
-    DateTime, Datelike, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeZone,
-    Utc,
-};
-use chrono_tz::Tz;
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, SecondsFormat, Utc};
 
 /// Stored timestamp text: RFC 3339, UTC, whole seconds (`…Z`), so text
 /// order is time order in SQL.
@@ -37,45 +33,26 @@ pub fn parse_hm(s: &str) -> Result<NaiveTime> {
     NaiveTime::parse_from_str(s, "%H:%M").with_context(|| format!("Bad time {s:?} (HH:MM)"))
 }
 
-/// The configured timezone.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Zone(pub Tz);
+/// The bot's zone: the shared one (`mxbot_common::clock::Zone`, its one DST rule), from
+/// `[kummerkasten] timezone`, else `TZ`, else Europe/Berlin.
+pub use mxbot_common::clock::Zone;
 
-impl Zone {
-    pub fn parse(name: &str) -> Result<Self> {
-        name.parse::<Tz>()
-            .map(Zone)
-            .map_err(|e| anyhow::anyhow!("Unknown timezone {name:?}: {e}"))
-    }
+/// The dates people see, in a [`Zone`].
+pub trait Days {
+    /// The local date of `t`.
+    fn date(&self, t: DateTime<Utc>) -> NaiveDate;
+    /// "Sunday, 18 October" (with the year when it isn't `today`'s).
+    fn day_label(&self, t: DateTime<Utc>, today: NaiveDate) -> String;
+    /// "Sunday, 18 October · 19:00".
+    fn day_time_label(&self, t: DateTime<Utc>, today: NaiveDate) -> String;
+}
 
-    pub fn local(&self, t: DateTime<Utc>) -> NaiveDateTime {
-        t.with_timezone(&self.0).naive_local()
-    }
-
-    pub fn date(&self, t: DateTime<Utc>) -> NaiveDate {
+impl Days for Zone {
+    fn date(&self, t: DateTime<Utc>) -> NaiveDate {
         self.local(t).date()
     }
 
-    /// The instant of local `date` `time`. In a DST gap the first valid
-    /// minute after it; when ambiguous, the earlier one.
-    pub fn at(&self, date: NaiveDate, time: NaiveTime) -> DateTime<Utc> {
-        let naive = date.and_time(time);
-        match self.0.from_local_datetime(&naive) {
-            LocalResult::Single(t) => t.with_timezone(&Utc),
-            LocalResult::Ambiguous(early, _) => early.with_timezone(&Utc),
-            LocalResult::None => (1..=180)
-                .find_map(|m| {
-                    self.0
-                        .from_local_datetime(&(naive + chrono::Duration::minutes(m)))
-                        .earliest()
-                })
-                .map(|t| t.with_timezone(&Utc))
-                .unwrap_or_else(|| Utc.from_utc_datetime(&naive)),
-        }
-    }
-
-    /// "Sunday, 18 October" (with the year when it isn't `today`'s).
-    pub fn day_label(&self, t: DateTime<Utc>, today: NaiveDate) -> String {
+    fn day_label(&self, t: DateTime<Utc>, today: NaiveDate) -> String {
         let d = self.date(t);
         if d.year() == today.year() {
             d.format("%A, %-d %B").to_string()
@@ -84,8 +61,7 @@ impl Zone {
         }
     }
 
-    /// "Sunday, 18 October · 19:00".
-    pub fn day_time_label(&self, t: DateTime<Utc>, today: NaiveDate) -> String {
+    fn day_time_label(&self, t: DateTime<Utc>, today: NaiveDate) -> String {
         format!(
             "{} · {}",
             self.day_label(t, today),
@@ -111,16 +87,15 @@ mod tests {
 
     #[test]
     fn local_times_survive_dst_changes() {
-        let zone = Zone::parse("Europe/Berlin").unwrap();
+        let zone = Zone::DEFAULT;
         // 29 March 2026: 02:00–03:00 doesn't exist in Berlin.
         let d = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
-        let t = zone.at(d, parse_hm("02:30").unwrap());
+        let t = zone.at(d.and_time(parse_hm("02:30").unwrap()));
         assert_eq!(zone.local(t).format("%H:%M").to_string(), "03:00");
         // Summer: 19:00 local is 17:00 UTC.
-        let t = zone.at(
-            NaiveDate::from_ymd_opt(2026, 7, 5).unwrap(),
-            parse_hm("19:00").unwrap(),
-        );
+        let t = zone.at(NaiveDate::from_ymd_opt(2026, 7, 5)
+            .unwrap()
+            .and_time(parse_hm("19:00").unwrap()));
         assert_eq!(to_text(t), "2026-07-05T17:00:00Z");
         assert_eq!(parse_text(&to_text(t)).unwrap(), t);
     }

@@ -11,11 +11,12 @@ pub struct Config {
     pub kummerkasten: KkConfig,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct KkConfig {
-    /// IANA timezone for every date residents see and every "which day".
-    #[serde(default = "default_timezone")]
-    pub timezone: String,
+    /// IANA timezone for every date residents see and every "which day"; without it `TZ`,
+    /// else Europe/Berlin (`mxbot_common::clock::Zone::or_env`). An unknown name is refused.
+    #[serde(default)]
+    pub timezone: Option<crate::time::Zone>,
     /// No longer used: the plenum's dates come from `[kummerkasten.calendar]`.
     /// Still accepted (and ignored, with a warning) for one release, so an
     /// older config keeps starting the bot.
@@ -54,20 +55,6 @@ pub enum Ui {
     Survey,
     /// The whole Kummerkasten: menu, feedback, ideas, results, summaries.
     Full,
-}
-
-impl Default for KkConfig {
-    fn default() -> Self {
-        Self {
-            timezone: default_timezone(),
-            plenum_time: None,
-            calendar: None,
-            settings: Tunables::default(),
-            mode: Mode::default(),
-            rooms: None,
-            ui: Ui::default(),
-        }
-    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -192,10 +179,6 @@ pub fn check_kummerkasten(kk: &KkConfig, security: &SecurityConfig) -> Result<()
     Ok(())
 }
 
-fn default_timezone() -> String {
-    "Europe/Berlin".to_owned()
-}
-
 /// Knobs admins can change with `!admin set <key> <value>`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Tunables {
@@ -289,7 +272,10 @@ mod tests {
     fn the_example_config_is_valid() {
         let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
         check_security(&config.security).unwrap();
-        crate::time::Zone::parse(&config.kummerkasten.timezone).unwrap();
+        assert_eq!(
+            config.kummerkasten.timezone,
+            Some(crate::time::Zone::DEFAULT)
+        );
         assert!(config.kummerkasten.plenum_time.is_none());
         let calendar = config.kummerkasten.calendar.as_ref().unwrap();
         assert_eq!(calendar.calendar, "plenum-house");
