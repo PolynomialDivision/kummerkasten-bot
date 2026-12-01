@@ -1483,3 +1483,141 @@ async fn a_resident_joining_a_chat_that_is_not_private_is_not_greeted_there() {
     assert!(!joined);
     assert_eq!(asked(&bench, "POST", "/leave").await, 0);
 }
+
+/// A check-in running for the house, as an admin starts it.
+async fn a_checkin(bench: &Bench) -> i64 {
+    bench
+        .kk
+        .engine
+        .db
+        .run(|c| {
+            let plan = crate::checkins::plan(
+                c,
+                "cleaning",
+                &crate::checkins::StartOptions::default(),
+                Utc::now(),
+                chrono::Duration::hours(24),
+            )?;
+            crate::checkins::start(c, &plan, ADMIN, Utc::now())
+        })
+        .await
+        .unwrap()
+}
+
+/// The new messages the bot sent into her chat (no edits, no reactions), as (first line,
+/// msgtype, `m.mentions`).
+async fn said_in_her_chat(bench: &Bench) -> Vec<(String, String, serde_json::Value)> {
+    bench
+        .server
+        .sent()
+        .await
+        .into_iter()
+        .filter(|s| {
+            s.room.as_str() == CHAT && s.event_type == "m.room.message" && s.rel_type().is_none()
+        })
+        .map(|s| {
+            (
+                s.first_line().to_owned(),
+                s.content["msgtype"].as_str().unwrap_or_default().to_owned(),
+                s.content["m.mentions"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// A check-in's notice and its reminder in her chat, in the full Kummerkasten and in survey-only
+/// mode: what they are sent as (a notice with a mention would not ring her phone).
+#[tokio::test]
+async fn a_checkin_notice_and_its_reminder_are_sent_as() {
+    for survey in [false, true] {
+        let mut bench = kummerkasten_bot_reading_her_chat().await;
+        if survey {
+            bench.kk.engine = bench.kk.engine.clone().survey_only(true);
+        }
+        let run = a_checkin(&bench).await;
+        let who = crate::engine::Who {
+            mxid: ALICE.to_owned(),
+            rooms: vec![HOUSE.to_owned()],
+        };
+        let her_chat = bench.bot.client.get_room(room(CHAT)).unwrap();
+        let before = said_in_her_chat(&bench).await.len();
+        for (which, txn) in [
+            (crate::engine::CheckinText::Notice, "notice-txn"),
+            (crate::engine::CheckinText::Reminder, "reminder-txn"),
+        ] {
+            let txn = mxbot_common::matrix_sdk::ruma::OwnedTransactionId::from(txn);
+            assert_eq!(
+                dm::tell_txn(&bench.kk, &her_chat, &who, run, which, &txn).await,
+                dm::Told::Sent,
+                "survey {survey}: {which:?}"
+            );
+        }
+        let said = said_in_her_chat(&bench).await.split_off(before);
+        assert_eq!(
+            said.iter()
+                .map(|(line, msgtype, mentions)| format!("{line} | {msgtype} | {mentions}"))
+                .collect::<Vec<_>>(),
+            match survey {
+                false => vec![
+                    "📊 New check-in! ✨ | m.notice | {}",
+                    "🔔 Quick reminder | m.notice | {}",
+                ],
+                true => vec![
+                    "📊 🧹 Cleaning check-in | m.notice | {}",
+                    "🔔 Quick reminder | m.notice | {}",
+                    "📊 🧹 Cleaning check-in | m.notice | {}",
+                ],
+            },
+            "survey {survey}"
+        );
+    }
+}
+
+/// The one exception to reading taps back: 📊 on a check-in's notice or reminder is not read
+/// back after a gap or a restart (no row says whose chat a check-in message is in, on purpose);
+/// her screen in that chat is.
+#[tokio::test]
+async fn a_checkin_notice_is_not_among_the_messages_whose_taps_are_read_back() {
+    let bench = kummerkasten_bot().await;
+    let run = a_checkin(&bench).await;
+    let who = crate::engine::Who {
+        mxid: ALICE.to_owned(),
+        rooms: vec![HOUSE.to_owned()],
+    };
+    let her_chat = bench.bot.client.get_room(room(CHAT)).unwrap();
+    let txn = mxbot_common::matrix_sdk::ruma::OwnedTransactionId::from("notice-txn");
+    assert_eq!(
+        dm::tell_txn(
+            &bench.kk,
+            &her_chat,
+            &who,
+            run,
+            crate::engine::CheckinText::Notice,
+            &txn
+        )
+        .await,
+        dm::Told::Sent
+    );
+    let notices: Vec<String> = bench
+        .kk
+        .engine
+        .db
+        .run(|c| {
+            let mut statement = c.prepare("SELECT event_id FROM checkin_messages")?;
+            let ids = statement
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        })
+        .await
+        .unwrap();
+    assert_eq!(notices.len(), 1);
+    let tracked: Vec<String> = dm::tracked(&bench.kk, room(CHAT))
+        .await
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
+    let (screen, _) = bench.screen().await;
+    assert_eq!(tracked, [screen]);
+    assert!(!tracked.contains(&notices[0]));
+}
