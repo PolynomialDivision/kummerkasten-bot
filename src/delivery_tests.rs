@@ -275,6 +275,8 @@ async fn a_summary_goes_into_the_central_room_with_its_buttons_and_is_recorded()
 #[tokio::test]
 async fn a_summary_while_the_homeserver_is_down_goes_out_once_when_it_is_back_also_after_a_restart()
 {
+    // the summary fails every try of the first round: two tries, not nine with 92 s between
+    mxbot_common::testing::quick_retries();
     let s = Setup::new().await;
     let db = s.db().await;
     let plenum = next_plenum(&db).await;
@@ -385,6 +387,8 @@ async fn a_message_for_a_room_the_bot_was_removed_from_is_given_up() {
 
 #[tokio::test]
 async fn a_message_that_waits_holds_the_ones_after_it_in_its_room() {
+    // the summary fails every try of the first round: two tries, not nine with 92 s between
+    mxbot_common::testing::quick_retries();
     let s = Setup::new().await;
     let db = s.db().await;
     let plenum = next_plenum(&db).await;
