@@ -341,7 +341,10 @@ Settings: `privacy_threshold` (results, default 3, never below 2),
 `reminder_hours` (the one check-in reminder, hours before it closes, default
 24), `summary_hours_before` (the plenum summary, default 24),
 `auto_complete` (default **off**: a plenum is completed by an admin; on, it
-is completed at `complete_at`, default 23:59, on its day).
+is completed at `complete_at`, default 23:59, on its day), `checkin_notifies`
+(default **on**: a check-in's notice and its reminder are a text that mentions
+the resident, so their phone rings; a notice would not. Off: quiet notices.
+Everything else the bot says stays a notice).
 
 ## Plenums and rounds
 

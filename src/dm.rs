@@ -257,7 +257,7 @@ pub async fn deliver_txn(
             first.get_or_insert(shown);
             continue;
         }
-        let content = markup::notice(&msg.text);
+        let content = markup::notice_or_alert(&msg.text, msg.notify.as_deref());
         let sent = send::post(room, &content, &key_of(txn.take())).await;
         let event_id = match sent {
             Ok(id) => id,
@@ -444,11 +444,16 @@ impl live::Source for Screen {
             .collect()
     }
 
-    async fn render(&self, _id: &str, room: &RoomId, _purpose: Purpose) -> Option<View> {
+    async fn render(&self, _id: &str, room: &RoomId, purpose: Purpose) -> Option<View> {
         let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         let (n, msg) = views.to_show.get(room).cloned()?;
         views.rendered.insert(room.to_owned(), n);
-        Some(View::new(markup::notice(&msg.text)).buttons(&msg.buttons))
+        // only a new message rings a phone; an edit of the screen notifies nobody anyway
+        let notify = match purpose {
+            Purpose::Post => msg.notify.as_deref(),
+            Purpose::Edit => None,
+        };
+        Some(View::new(markup::notice_or_alert(&msg.text, notify)).buttons(&msg.buttons))
     }
 
     async fn posted(&self, _id: &str, room: &RoomId, event: &EventId) {
@@ -1473,9 +1478,14 @@ pub async fn tell_txn(
     if kk.engine.is_survey() {
         return tell_survey(kk, room, who, run_id, which, txn).await;
     }
+    let notify = kk
+        .settings
+        .get()
+        .checkin_notifies
+        .then_some(who.mxid.as_str());
     let event_id = match send::post(
         room,
-        &markup::notice(&text),
+        &markup::notice_or_alert(&text, notify),
         &SendKey::stored(txn.to_owned()),
     )
     .await
@@ -1531,6 +1541,15 @@ async fn tell_survey(
             return Told::Failed;
         }
     };
+    // the first one is the news (the check-in, the reminder's note): it rings her phone
+    let mut msgs = msgs.into_iter();
+    let first = msgs
+        .next()
+        .map(|msg| match kk.settings.get().checkin_notifies {
+            true => msg.notifying(&who.mxid),
+            false => msg,
+        });
+    let msgs: Vec<Msg> = first.into_iter().chain(msgs).collect();
     let sent = deliver_txn(kk, room, &who.mxid, msgs, Some(txn)).await;
     kk.wake.notify_one();
     if sent {

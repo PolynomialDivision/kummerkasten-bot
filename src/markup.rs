@@ -109,6 +109,26 @@ pub fn notice(text: &str) -> Message {
     Message::html(plain, html).notice()
 }
 
+/// A message that rings `user`'s phone: a text (a notice with a mention does not notify) that
+/// mentions them, without a pill (it is their own chat).
+pub fn alert(text: &str, user: &mxbot_common::matrix_sdk::ruma::UserId) -> Message {
+    let (plain, html) = if TEST_MODE.load(Ordering::Relaxed) {
+        render(&with_banner(text))
+    } else {
+        render(text)
+    };
+    Message::html(plain, html).mention(user)
+}
+
+/// `text` as a notice, or as an [`alert`] for `notify` (a Matrix ID; one that is none: a
+/// notice).
+pub fn notice_or_alert(text: &str, notify: Option<&str>) -> Message {
+    match notify.and_then(|mxid| mxbot_common::matrix_sdk::ruma::UserId::parse(mxid).ok()) {
+        Some(user) => alert(text, &user),
+        None => notice(text),
+    }
+}
+
 fn with_banner(text: &str) -> String {
     format!("{TEST_BANNER}\n\n{text}")
 }

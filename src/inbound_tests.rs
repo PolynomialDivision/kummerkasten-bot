@@ -1526,13 +1526,24 @@ async fn said_in_her_chat(bench: &Bench) -> Vec<(String, String, serde_json::Val
 }
 
 /// A check-in's notice and its reminder in her chat, in the full Kummerkasten and in survey-only
-/// mode: what they are sent as (a notice with a mention would not ring her phone).
+/// mode, ring her phone: a text that mentions her (a notice with a mention would not). In
+/// survey-only mode the reminder's note does, her screen posted below it again does not. With
+/// `checkin_notifies` off: quiet notices, as before.
 #[tokio::test]
-async fn a_checkin_notice_and_its_reminder_are_sent_as() {
-    for survey in [false, true] {
+async fn a_checkin_notice_and_its_reminder_mention_her_unless_switched_off() {
+    for (survey, notifies) in [(false, true), (true, true), (false, false), (true, false)] {
         let mut bench = kummerkasten_bot_reading_her_chat().await;
         if survey {
             bench.kk.engine = bench.kk.engine.clone().survey_only(true);
+        }
+        if !notifies {
+            bench
+                .kk
+                .settings
+                .store()
+                .set("checkin_notifies", "false")
+                .await
+                .unwrap();
         }
         let run = a_checkin(&bench).await;
         let who = crate::engine::Who {
@@ -1553,22 +1564,28 @@ async fn a_checkin_notice_and_its_reminder_are_sent_as() {
             );
         }
         let said = said_in_her_chat(&bench).await.split_off(before);
+        let her = r#"{"user_ids":["@alice:example.org"]}"#;
+        let (text, notice) = match notifies {
+            true => ("m.text", her),
+            false => ("m.notice", "{}"),
+        };
+        let want: Vec<String> = match survey {
+            false => vec![
+                format!("📊 New check-in! ✨ | {text} | {notice}"),
+                format!("🔔 Quick reminder | {text} | {notice}"),
+            ],
+            true => vec![
+                format!("📊 🧹 Cleaning check-in | {text} | {notice}"),
+                format!("🔔 Quick reminder | {text} | {notice}"),
+                "📊 🧹 Cleaning check-in | m.notice | {}".to_owned(),
+            ],
+        };
         assert_eq!(
             said.iter()
                 .map(|(line, msgtype, mentions)| format!("{line} | {msgtype} | {mentions}"))
                 .collect::<Vec<_>>(),
-            match survey {
-                false => vec![
-                    "📊 New check-in! ✨ | m.notice | {}",
-                    "🔔 Quick reminder | m.notice | {}",
-                ],
-                true => vec![
-                    "📊 🧹 Cleaning check-in | m.notice | {}",
-                    "🔔 Quick reminder | m.notice | {}",
-                    "📊 🧹 Cleaning check-in | m.notice | {}",
-                ],
-            },
-            "survey {survey}"
+            want,
+            "survey {survey}, notifies {notifies}"
         );
     }
 }
@@ -1620,4 +1637,56 @@ async fn a_checkin_notice_is_not_among_the_messages_whose_taps_are_read_back() {
     let (screen, _) = bench.screen().await;
     assert_eq!(tracked, [screen]);
     assert!(!tracked.contains(&notices[0]));
+}
+
+/// The homeserver away when a check-in's notice goes: tried again with its transaction ID (the
+/// outbox does that), it still rings her phone once it is back.
+#[tokio::test]
+async fn a_checkin_notice_while_the_homeserver_is_away_still_mentions_her_once_it_is_back() {
+    mxbot_common::testing::quick_retries();
+    let bench = kummerkasten_bot_reading_her_chat().await;
+    let run = a_checkin(&bench).await;
+    let who = crate::engine::Who {
+        mxid: ALICE.to_owned(),
+        rooms: vec![HOUSE.to_owned()],
+    };
+    let her_chat = bench.bot.client.get_room(room(CHAT)).unwrap();
+    let txn = mxbot_common::matrix_sdk::ruma::OwnedTransactionId::from("notice-txn");
+    let tell = || {
+        dm::tell_txn(
+            &bench.kk,
+            &her_chat,
+            &who,
+            run,
+            crate::engine::CheckinText::Notice,
+            &txn,
+        )
+    };
+    struct While(Arc<std::sync::atomic::AtomicBool>);
+    impl wiremock::Match for While {
+        fn matches(&self, _: &wiremock::Request) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path_regex(r"/send/m\.room\.message/"))
+        .and(While(Arc::clone(&away)))
+        .respond_with(wiremock::ResponseTemplate::new(502))
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    let before = said_in_her_chat(&bench).await.len();
+    assert_eq!(tell().await, dm::Told::Failed);
+    away.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(tell().await, dm::Told::Sent);
+    // every try (the server records the refused ones too) and the one that went through
+    let said = said_in_her_chat(&bench).await.split_off(before);
+    assert!(said.len() >= 2, "{said:?}");
+    let want = (
+        "📊 New check-in! ✨".to_owned(),
+        "m.text".to_owned(),
+        json!({"user_ids": [ALICE]}),
+    );
+    assert!(said.iter().all(|s| *s == want), "{said:?}");
 }

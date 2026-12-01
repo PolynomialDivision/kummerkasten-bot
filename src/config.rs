@@ -201,6 +201,14 @@ pub struct Tunables {
     /// The one check-in reminder goes this many hours before it closes.
     #[serde(default = "default_reminder_hours")]
     pub reminder_hours: u32,
+    /// A check-in's notice and reminder ring the resident's phone: a text that mentions them
+    /// (a notice does not notify). Off: quiet notices, as before.
+    #[serde(default = "on")]
+    pub checkin_notifies: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 fn default_reminder_hours() -> u32 {
@@ -220,6 +228,7 @@ impl Default for Tunables {
             auto_complete: false,
             summary_hours_before: default_summary_hours(),
             reminder_hours: default_reminder_hours(),
+            checkin_notifies: true,
         }
     }
 }

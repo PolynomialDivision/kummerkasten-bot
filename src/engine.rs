@@ -76,6 +76,8 @@ pub struct Msg {
     pub buttons: Vec<String>,
     /// Its buttons are the ones that work now (screens, the code receipt).
     pub live: bool,
+    /// Posted as a new message, it rings this resident's phone ([`Msg::notifying`]).
+    pub notify: Option<String>,
 }
 
 impl Msg {
@@ -85,6 +87,7 @@ impl Msg {
             text: text.to_owned(),
             buttons: Vec::new(),
             live: false,
+            notify: None,
         }
     }
 
@@ -94,6 +97,7 @@ impl Msg {
             text,
             buttons: Vec::new(),
             live: false,
+            notify: None,
         }
     }
 
@@ -103,6 +107,7 @@ impl Msg {
             buttons: view.keys(),
             text: view.text,
             live: true,
+            notify: None,
         }
     }
 
@@ -121,7 +126,15 @@ impl Msg {
             text,
             buttons: view.keys(),
             live: true,
+            notify: None,
         }
+    }
+
+    /// This message, posted as a new one, rings `mxid`'s phone: a text that mentions them, not
+    /// a notice (a check-in's notice and reminder).
+    pub fn notifying(mut self, mxid: &str) -> Self {
+        self.notify = Some(mxid.to_owned());
+        self
     }
 
     /// Whether it goes when the current flow ends.

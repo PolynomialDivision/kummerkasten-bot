@@ -80,3 +80,6 @@ summary_hours_before = 24
 # The one check-in reminder goes this many hours before the check-in closes
 # (to those who haven't answered; per check-in it can be switched off).
 reminder_hours = 24
+# A check-in's notice and its reminder ring the resident's phone (a text that
+# mentions them; everything else stays a quiet notice). false: quiet notices.
+checkin_notifies = true
