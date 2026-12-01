@@ -13,7 +13,7 @@
 //! retried with a growing wait, never forgotten while the message is still
 //! there; a chat a resident left is left only once it is redacted.
 
-use std::{sync::Mutex, time::Duration};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use mxbot_common::{
@@ -65,7 +65,7 @@ impl Rounds for Clock {
         // container turns unhealthy. Either way the clock does not stop
         // unnoticed (notices, reminders, closing, redactions).
         tick(&self.kk).await;
-        match take_failure() {
+        match take_failure(&self.kk) {
             None => self.alive.ok(),
             Some(reason) => self.alive.failed(reason),
         }
@@ -74,22 +74,19 @@ impl Rounds for Clock {
     }
 }
 
-/// The first failure of the running round, for the status file
-/// (`mxbot_common::status`): only [`run`] runs the clocks, one round at a time.
-static ROUND_FAILURE: Mutex<Option<String>> = Mutex::new(None);
-
-/// A clock of this round failed: logged where it happened, noted here.
-fn note(what: &str, error: &dyn std::fmt::Display) {
-    note_reason(format!("{what}: {error:#}"));
+/// A clock of this round failed: logged where it happened, noted in `kk.round_failure` (the
+/// first of the round counts; only [`run`] runs the clocks, one round at a time).
+fn note(kk: &Kk, what: &str, error: &dyn std::fmt::Display) {
+    note_reason(kk, format!("{what}: {error:#}"));
 }
 
-fn note_reason(reason: String) {
-    let mut failure = ROUND_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+fn note_reason(kk: &Kk, reason: String) {
+    let mut failure = kk.round_failure.lock().unwrap_or_else(|e| e.into_inner());
     failure.get_or_insert(reason);
 }
 
-fn take_failure() -> Option<String> {
-    ROUND_FAILURE
+fn take_failure(kk: &Kk) -> Option<String> {
+    kk.round_failure
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
@@ -154,7 +151,7 @@ async fn plenum_clock(kk: &Kk) {
         ),
         Err(error) => {
             tracing::error!(%error, "Plenum clock failed");
-            note("Plenum clock failed", &error);
+            note(kk, "Plenum clock failed", &error);
         }
     }
 }
@@ -194,7 +191,7 @@ async fn summary_clock(kk: &Kk) {
         .await;
     if let Err(error) = queued {
         tracing::error!(%error, "Summary clock failed");
-        note("Summary clock failed", &error);
+        note(kk, "Summary clock failed", &error);
     }
 }
 
@@ -223,7 +220,7 @@ async fn checkin_clock(kk: &Kk) {
         .await;
     if let Err(error) = queued {
         tracing::error!(%error, "Check-in clock failed");
-        note("Check-in clock failed", &error);
+        note(kk, "Check-in clock failed", &error);
     }
 }
 
@@ -234,7 +231,7 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
         Ok(batches) => batches,
         Err(error) => {
             tracing::error!(%error, "Reading the outbox failed");
-            note("Reading the outbox failed", &error);
+            note(kk, "Reading the outbox failed", &error);
             return;
         }
     };
@@ -243,7 +240,7 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
             Ok(targets) => targets,
             Err(error) => {
                 tracing::error!(%error, kind = kind.as_str(), "Could not decide who gets a message");
-                note("Could not decide who gets a message", &error);
+                note(kk, "Could not decide who gets a message", &error);
                 continue;
             }
         };
@@ -254,7 +251,7 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
             .await
         {
             tracing::error!(%error, "Could not queue the messages of a batch");
-            note("Could not queue the messages of a batch", &error);
+            note(kk, "Could not queue the messages of a batch", &error);
         }
     }
     let shared = outbox::outbox(&kk.engine.db);
@@ -268,7 +265,7 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
         Ok(round) => round,
         Err(error) => {
             tracing::error!(%error, "Reading the outbox failed");
-            note("Reading the outbox failed", &error);
+            note(kk, "Reading the outbox failed", &error);
             return;
         }
     };
@@ -298,7 +295,7 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
         }
         // the bot was removed from the room (or the row is broken): not tried again
         tracing::error!(room = %row.room, "An outbox message given up: {reason}");
-        note_reason(format!("an outbox message given up: {reason}"));
+        note_reason(kk, format!("an outbox message given up: {reason}"));
     }
     // a redaction that failed again in this round and keeps failing
     let tried_after = kk
@@ -316,13 +313,13 @@ pub(crate) async fn outbox_clock(kk: &Kk) {
     });
     if keeps_failing {
         tracing::warn!("A redaction keeps failing; trying again later");
-        note_reason("A redaction keeps failing".to_owned());
+        note_reason(kk, "A redaction keeps failing".to_owned());
     }
     // Nothing of the batch left to send: forget it, and with it who was told.
     for group in groups {
         if let Err(error) = shared.remove_group(&group).await {
             tracing::error!(%error, "Could not update the outbox");
-            note("Could not update the outbox", &error);
+            note(kk, "Could not update the outbox", &error);
         }
     }
     // Aggregate counts only (how many were told), never who.
@@ -357,10 +354,10 @@ impl Sender for KkSender<'_> {
             dm::Told::Sent => Sent::Delivered,
             dm::Told::NotNeeded => Sent::NotNeeded,
             dm::Told::Failed => {
-                note_reason(format!(
-                    "an outbox message ({}) not sent",
-                    item.kind.as_str()
-                ));
+                note_reason(
+                    self.kk,
+                    format!("an outbox message ({}) not sent", item.kind.as_str()),
+                );
                 if row.attempts + 1 == outbox::STUCK_AFTER as u32 {
                     tracing::warn!(
                         kind = item.kind.as_str(),
@@ -535,7 +532,7 @@ async fn send_item(kk: &Kk, item: &outbox::Item) -> dm::Told {
             Ok(false) => return dm::Told::NotNeeded,
             Err(error) => {
                 tracing::error!(%error, "Could not read a check-in to announce");
-                note("Could not read a check-in to announce", &error);
+                note(kk, "Could not read a check-in to announce", &error);
                 return dm::Told::Failed;
             }
         }
@@ -547,7 +544,7 @@ async fn send_item(kk: &Kk, item: &outbox::Item) -> dm::Told {
             Ok((_, text)) => text,
             Err(error) => {
                 tracing::error!(%error, "Could not write an announcement");
-                note("Could not write an announcement", &error);
+                note(kk, "Could not write an announcement", &error);
                 return dm::Told::Failed;
             }
         };
@@ -564,7 +561,7 @@ async fn send_item(kk: &Kk, item: &outbox::Item) -> dm::Told {
         Ok(None) => return dm::Told::NotNeeded,
         Err(error) => {
             tracing::error!(%error, "Could not write a plenum message");
-            note("Could not write a plenum message", &error);
+            note(kk, "Could not write a plenum message", &error);
             return dm::Told::Failed;
         }
     };
@@ -626,7 +623,7 @@ async fn expire_drafts(kk: &Kk) {
         Ok(stale) => stale,
         Err(error) => {
             tracing::error!(%error, "Expiring drafts failed");
-            note("Expiring drafts failed", &error);
+            note(kk, "Expiring drafts failed", &error);
             return;
         }
     };
@@ -651,7 +648,7 @@ async fn expire_drafts(kk: &Kk) {
             Ok(menu) => msgs.extend(menu),
             Err(error) => {
                 tracing::error!(%error, "No fresh menu after expiry");
-                note("No fresh menu after expiry", &error);
+                note(kk, "No fresh menu after expiry", &error);
             }
         }
         dm::deliver(kk, &room, &mxid, msgs).await;
@@ -675,7 +672,7 @@ pub(crate) async fn redact_marked(kk: &Kk) {
             Ok(_) => return,
             Err(error) => {
                 tracing::error!(%error, "Reading events to redact failed");
-                note("Reading events to redact failed", &error);
+                note(kk, "Reading events to redact failed", &error);
                 return;
             }
         };
@@ -690,7 +687,7 @@ pub(crate) async fn redact_marked(kk: &Kk) {
             .await
         {
             tracing::error!(%error, "Could not hand redactions to the outbox");
-            note("Could not hand redactions to the outbox", &error);
+            note(kk, "Could not hand redactions to the outbox", &error);
             return;
         }
     }
@@ -703,7 +700,7 @@ async fn leave_left_chats(kk: &Kk) {
         Ok(rooms) => rooms,
         Err(error) => {
             tracing::error!(%error, "Reading chats to leave failed");
-            note("Reading chats to leave failed", &error);
+            note(kk, "Reading chats to leave failed", &error);
             return;
         }
     };
@@ -711,14 +708,14 @@ async fn leave_left_chats(kk: &Kk) {
         if let Some(room) = room_of(kk, &room_id) {
             if let Err(error) = room.leave().await {
                 tracing::warn!(%error, "Could not leave a closed chat; trying again later");
-                note("Could not leave a closed chat", &error);
+                note(kk, "Could not leave a closed chat", &error);
                 continue;
             }
         }
         let r = room_id.clone();
         if let Err(error) = kk.engine.db.run(move |c| store::left_room(c, &r)).await {
             tracing::error!(%error, "Could not note a left chat");
-            note("Could not note a left chat", &error);
+            note(kk, "Could not note a left chat", &error);
         }
     }
 }
@@ -729,7 +726,7 @@ async fn post_notices(kk: &Kk) {
         Ok(pending) => pending,
         Err(error) => {
             tracing::error!(%error, "Reading pending notices failed");
-            note("Reading pending notices failed", &error);
+            note(kk, "Reading pending notices failed", &error);
             return;
         }
     };
@@ -750,7 +747,7 @@ async fn post_notices(kk: &Kk) {
         // Cleared first: a crash below means no notice, never two.
         if let Err(error) = kk.engine.db.run(move |c| store::clear_notice(c, &m)).await {
             tracing::error!(%error, "Could not clear a notice");
-            note("Could not clear a notice", &error);
+            note(kk, "Could not clear a notice", &error);
             continue;
         }
         let (Some(room), Some(user)) = (room, user) else {
@@ -777,7 +774,7 @@ async fn post_notices(kk: &Kk) {
             Ok(menu) => msgs.extend(menu),
             Err(error) => {
                 tracing::error!(%error, "No fresh menu after clearing");
-                note("No fresh menu after clearing", &error);
+                note(kk, "No fresh menu after clearing", &error);
             }
         }
         dm::deliver(kk, &room, &resident.mxid, msgs).await;

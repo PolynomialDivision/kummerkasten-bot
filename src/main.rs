@@ -204,6 +204,7 @@ async fn main() -> Result<()> {
         screens,
         chats,
         edits: dm::edits(&bot.client),
+        round_failure: Arc::default(),
     };
 
     inbound(&bot, &kk).await?.start().await?;

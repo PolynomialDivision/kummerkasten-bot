@@ -232,6 +232,7 @@ async fn bench(her_chat_encrypted: bool) -> Bench {
         test_users: None,
         managed_rooms: None,
         calendar: Arc::default(),
+        round_failure: Arc::default(),
     };
     let clock = (std::time::SystemTime::now(), tokio::time::Instant::now());
     let inbound = receiving(&bot, &kk, clock).await;

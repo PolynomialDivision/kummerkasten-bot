@@ -80,6 +80,9 @@ pub struct Kk {
     /// Edits of what the bot posted in house rooms (summaries amended by an update):
     /// through live, in memory ([`edit_notice`]).
     pub edits: Live<live::Given, MemoryStore>,
+    /// The first failure of the clock's running round, for the status file
+    /// ([`crate::scheduler`]).
+    pub round_failure: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// The residents' chats as the bot keeps them, in `residents` (`dm_room_id`, `dm_joined`):

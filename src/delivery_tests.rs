@@ -160,6 +160,7 @@ impl Setup {
             test_users: None,
             managed_rooms: None,
             calendar: Arc::default(),
+            round_failure: Arc::default(),
         }
     }
 }
@@ -653,6 +654,39 @@ async fn within_seconds(done: impl Fn() -> bool) -> bool {
     done()
 }
 
+/// A failure one bot's clock noted is that bot's: a second bot (another `Kk`) running its clock
+/// at the same time reports its own rounds, not the first one's failure.
+#[tokio::test]
+async fn a_failure_is_the_round_of_the_bot_that_noted_it() {
+    let (broken, fine) = (Setup::new().await, Setup::new().await);
+    let db = broken.db().await;
+    db.run(|c| {
+        c.execute_batch("DROP TABLE outbox_batches")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let broken = broken.kk(db).await;
+    crate::scheduler::outbox_clock(&broken).await;
+
+    let kk = fine.kk(fine.db().await).await;
+    let alive = mxbot_common::supervise::report("kummerkasten clock under test: its own round");
+    let clock = tokio::spawn(crate::scheduler::run(kk, alive.clone()));
+    let task = || {
+        mxbot_common::supervise::snapshot()
+            .into_iter()
+            .find(|t| t.name == alive.name())
+            .unwrap()
+    };
+    assert!(within_seconds(|| task().ok_total + task().failed_total >= 1).await);
+    clock.abort();
+    let task = task();
+    assert_eq!(
+        (task.ok_total, task.failed_total, task.last_err_reason),
+        (1, 0, None)
+    );
+}
+
 /// The clock as `main` runs it: a round at its start (what waited while the bot was down goes
 /// out then), a round as soon as a handler wakes it (not only every minute), and after a
 /// restart nothing that went out goes again. The plenums count as announced, so only what the
@@ -687,18 +721,14 @@ async fn the_clock_runs_at_its_start_and_when_woken_and_sends_nothing_twice() {
         within_seconds(|| s.sends.messages().len() > 1).await,
         "woken, not after a minute"
     );
-    // the round that sent it is over (it ends with its result in the status file; other tests
-    // running at the same time may note a failure into it, so any result counts)
+    // the round that sent it is over (it ends with its result in the status file: a good one)
     let task = || {
         mxbot_common::supervise::snapshot()
             .into_iter()
             .find(|t| t.name == alive.name())
             .unwrap()
     };
-    let rounds = || {
-        let task = task();
-        task.ok_total + task.failed_total
-    };
+    let rounds = || task().ok_total;
     assert!(within_seconds(|| rounds() >= 2).await);
     let sent = s.sends.messages().len();
     assert_eq!(waiting(&db).await, (0, 0));
@@ -715,4 +745,5 @@ async fn the_clock_runs_at_its_start_and_when_woken_and_sends_nothing_twice() {
     assert!(within_seconds(|| rounds() > before).await);
     clock.abort();
     assert_eq!(s.sends.messages().len(), sent);
+    assert_eq!(task().failed_total, 0);
 }
