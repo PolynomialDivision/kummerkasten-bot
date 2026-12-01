@@ -728,6 +728,129 @@ async fn a_message_in_the_clear_is_dropped_in_a_chat_the_store_knows_as_unencryp
     assert_eq!(bench.sends().await, Vec::<String>::new());
 }
 
+/// Where `who` is in the Kummerkasten (her session's flow).
+async fn flow_of(bench: &Bench, who: &'static str) -> String {
+    bench
+        .kk
+        .engine
+        .db
+        .run(move |c| {
+            Ok(
+                c.query_row("SELECT flow FROM sessions WHERE mxid = ?1", [who], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_tap_in_one_residents_chat_does_not_wait_for_the_server_round_of_another() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    const CAROL: &str = "@carol:example.org";
+    const CAROL_CHAT: &str = "!carol-chat:example.org";
+    let bench = kummerkasten_bot().await;
+    // Carol's chat next to Alice's: open, private, her menu in sight
+    bench.server.join(&bench.bot, room(CAROL_CHAT)).await;
+    encrypted_room(&bench.server, &bench.bot, CAROL_CHAT).await;
+    private_chat(&bench.server, CAROL_CHAT, CAROL).await;
+    in_the_house(&bench.server, CAROL).await;
+    bench
+        .kk
+        .engine
+        .db
+        .run(|c| {
+            store::set_dm(c, CAROL, CAROL_CHAT)?;
+            store::set_joined(c, CAROL)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dm::open_chat(&bench.kk, user(CAROL)).await.unwrap(),
+        dm::Opened::Existing
+    );
+    let (_, carols_screen) = bench.kk.engine.screen_event(CAROL).await.unwrap().unwrap();
+    bench
+        .deliver(
+            CAROL_CHAT,
+            vec![from(CAROL_CHAT, BOT_USER)
+                .text_msg("menu")
+                .event_id(OwnedEventId::try_from(carols_screen.as_str()).unwrap())
+                .into_raw_sync()],
+        )
+        .await;
+    let carols_key = {
+        let event = carols_screen.clone();
+        let buttons = bench
+            .kk
+            .engine
+            .db
+            .run(move |c| store::screen_buttons(c, CAROL_CHAT, &event))
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        buttons.into_iter().next().expect("her menu has buttons").0
+    };
+    let (alices_screen, buttons) = bench.screen().await;
+    let alices_key = buttons.first().expect("the menu has buttons").clone();
+    let (alice_before, carol_before) = (bench.flow().await, flow_of(&bench, CAROL).await);
+    bench.sends().await;
+
+    // from now on the server takes 1.5 s to say whether Carol is in the house
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path(format!(
+            "/_matrix/client/v3/rooms/{HOUSE}/state/m.room.member/{CAROL}"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"membership": "join"}))
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    // Carol taps, Alice taps a moment later in her own chat
+    let carol_taps = bench.deliver(
+        CAROL_CHAT,
+        vec![from(CAROL_CHAT, CAROL)
+            .reaction(id(&carols_screen), &carols_key)
+            .event_id(event_id!("$carol-tap"))
+            .into_raw_sync()],
+    );
+    let alice_taps = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        bench
+            .deliver(
+                CHAT,
+                vec![from(CHAT, ALICE)
+                    .reaction(id(&alices_screen), &alices_key)
+                    .event_id(event_id!("$alice-tap"))
+                    .into_raw_sync()],
+            )
+            .await;
+    };
+    let alice_moved_on = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let tapped = tokio::time::Instant::now();
+        while bench.flow().await == alice_before && tapped.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tapped.elapsed()
+    };
+    let ((), (), took) = tokio::join!(carol_taps, alice_taps, alice_moved_on);
+    assert!(
+        took < Duration::from_millis(1000),
+        "Alice's tap waited for Carol's: {took:?}"
+    );
+    assert_ne!(bench.flow().await, alice_before, "Alice moved on");
+    assert_ne!(
+        flow_of(&bench, CAROL).await,
+        carol_before,
+        "Carol moved on once the server answered"
+    );
+}
+
 #[tokio::test]
 async fn a_tap_on_her_screen_in_a_sync_gap_moves_her_on_once_and_is_kept_as_an_id_only() {
     use mxbot_common::matrix_sdk::test_utils::mocks::RoomRelationsResponseTemplate;
