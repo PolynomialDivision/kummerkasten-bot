@@ -24,6 +24,8 @@ use mxbot_common::{
 };
 use serde_json::json;
 
+mod corpus;
+
 use crate::{
     config::Tunables,
     db,
