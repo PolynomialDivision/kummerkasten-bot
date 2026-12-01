@@ -4,9 +4,12 @@
 use crate::time::Days as _;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
-use mxbot_common::matrix_sdk::{
-    ruma::{OwnedRoomId, OwnedUserId},
-    RoomState,
+use mxbot_common::{
+    command::{Commands, Spec},
+    matrix_sdk::{
+        ruma::{OwnedRoomId, OwnedUserId},
+        RoomState,
+    },
 };
 
 use crate::{
@@ -66,25 +69,42 @@ pub const MAX_COMMANDS: usize = 120;
 /// short: how many ran, and only what needs a look (warnings).
 const SHORT_FROM: usize = 8;
 
-/// One message, one or more commands: every line starting with `!kk` begins
-/// a command; other lines continue the one before (a long text may wrap).
-pub fn split_commands(body: &str) -> Vec<String> {
-    let mut commands: Vec<String> = Vec::new();
-    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let starts = line
-            .split_whitespace()
-            .next()
-            .is_some_and(|w| w.eq_ignore_ascii_case("!kk"));
-        match commands.last_mut() {
-            Some(last) if !starts => {
-                last.push(' ');
-                last.push_str(line);
-            }
-            _ => commands.push(line.to_owned()),
-        }
-    }
-    commands
-}
+/// `!kk …`: one message, one or more commands (`continued_lines`): every line starting with
+/// `!kk` begins a command; other lines continue the one before (a long text may wrap). As
+/// written (`raw_body`); what follows the verb is read by [`dispatch`], which also says what it
+/// does not know. The console lets only an admin's in their direct chat through as theirs.
+pub const COMMANDS: Commands = Commands::family(
+    "kk",
+    &[
+        Spec::new("help", "", ""),
+        Spec::new("rooms", "", ""),
+        Spec::new("entry", "", ""),
+        Spec::new("invite-all", "", ""),
+        Spec::new("plenums", "", ""),
+        Spec::new("plenum", "", ""),
+        Spec::new("round", "", ""),
+        Spec::new("topics", "", ""),
+        Spec::new("locations", "", ""),
+        Spec::new("problems", "", ""),
+        Spec::new("topic", "", ""),
+        Spec::new("location", "", ""),
+        Spec::new("problem", "", ""),
+        Spec::new("surveys", "", ""),
+        Spec::new("survey", "", ""),
+        Spec::new("checkins", "", ""),
+        Spec::new("checkin", "", ""),
+        Spec::new("results", "", ""),
+        Spec::new("metrics", "", ""),
+        Spec::new("metric", "", ""),
+        Spec::new("ideas", "", ""),
+        Spec::new("idea", "", ""),
+        Spec::new("measures", "", ""),
+        Spec::new("measure", "", ""),
+        Spec::new("summary", "", ""),
+    ],
+)
+.raw_body()
+.continued_lines();
 
 /// The answer to changing rooms the config manages.
 pub fn managed() -> anyhow::Error {
@@ -101,18 +121,17 @@ fn heading(command: &str) -> String {
     format!("`{}`{more}", words[..shown].join(" "))
 }
 
-/// Runs the commands of a message one after the other and answers once.
-/// Stops at the first that fails: later ones often build on it (a question,
-/// then its choices).
-pub async fn run(kk: &Kk, sender: &OwnedUserId, body: &str) -> String {
-    let commands = split_commands(body);
+/// Runs the commands of a message ([`COMMANDS`], each as written) one after the other and
+/// answers once. Stops at the first that fails: later ones often build on it (a question, then
+/// its choices).
+pub async fn run(kk: &Kk, sender: &OwnedUserId, commands: &[&str]) -> String {
     if commands.len() > MAX_COMMANDS {
         return format!(
             "😕 At most {MAX_COMMANDS} commands per message. This one has {}. Nothing was run.",
             commands.len()
         );
     }
-    if let [command] = commands.as_slice() {
+    if let [command] = commands {
         return match dispatch(kk, sender, command).await {
             Ok(reply) => reply,
             Err(error) if error.is::<Unknown>() && kk.engine.is_survey() => format!(
@@ -626,7 +645,7 @@ mod tests {
 going for you?
 ";
         assert_eq!(
-            split_commands(body),
+            COMMANDS.split(body),
             [
                 "!kk metric add cleaning.toilets cleaning How clean (1–5)",
                 "!kk problem add cleaning.paper cleaning Paper missing",
@@ -634,7 +653,7 @@ going for you?
             ]
         );
         // One command, as before.
-        assert_eq!(split_commands("  !kk round  "), ["!kk round"]);
+        assert_eq!(COMMANDS.split("  !kk round  "), ["!kk round"]);
         assert_eq!(
             heading("!kk survey toilets choice 2 add problem x"),
             "`!kk survey toilets choice 2` …"

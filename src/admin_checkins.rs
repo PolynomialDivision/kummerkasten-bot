@@ -678,7 +678,11 @@ async fn survey_files() -> String {
 pub async fn upload(kk: &Kk, sender: &OwnedUserId, file: &FileMessageEventContent) -> String {
     let read = read_upload(kk, file).await;
     match read {
-        Ok((name, text)) if name.ends_with(".txt") => crate::admin::run(kk, sender, &text).await,
+        Ok((name, text)) if name.ends_with(".txt") => {
+            let commands = crate::admin::COMMANDS.split(&text);
+            let commands: Vec<&str> = commands.iter().map(AsRef::as_ref).collect();
+            crate::admin::run(kk, sender, &commands).await
+        }
         Ok((_, text)) => apply_file(kk, text)
             .await
             .unwrap_or_else(|error| format!("😕 {error:#}")),

@@ -5,7 +5,8 @@
 //! bot's answers before the commands went through the shared table. Every text is made up.
 
 use mxbot_common::{
-    dispatch::{Event, Origin, Said},
+    command::Parsed,
+    dispatch::{Call, Command, Event, Origin, Part, Said},
     matrix_sdk::ruma::{
         events::room::message::RoomMessageEventContent, MilliSecondsSinceUnixEpoch,
     },
@@ -196,7 +197,34 @@ const CHAT_BODIES: &[&str] = &[
     "menu",
 ];
 
-/// One message as the pipeline hands it over once decrypted.
+/// What the pipeline makes of `body` with the bot's table: its commands, if it is one.
+fn read(body: &str) -> Option<(Call, String, Vec<Part>)> {
+    let table = crate::admin::COMMANDS;
+    let mut parts = Vec::new();
+    for (n, text) in table.split(body).into_iter().enumerate() {
+        let call = match table.parse_as(&text, || false) {
+            Parsed::Run(run) => Call::Run {
+                spec: run.spec,
+                word: run.word.to_owned(),
+                rest: run.rest.to_owned(),
+            },
+            Parsed::Refused(spec) => Call::Refused(spec),
+            Parsed::Unknown(word) => Call::Unknown(word.to_owned()),
+            Parsed::NotOurs if n == 0 => return None,
+            Parsed::NotOurs => continue,
+        };
+        parts.push(Part {
+            call,
+            text: text.into_owned(),
+        });
+    }
+    let mut parts = parts.into_iter();
+    let first = parts.next()?;
+    Some((first.call, first.text, parts.collect()))
+}
+
+/// One message as the pipeline hands it over once decrypted: a command of the bot's table to
+/// `on_command`, the rest to `on_message`.
 async fn hand_over(bench: &Bench, n: usize, room_id: &str, sender: &str, body: &str) {
     let event = Event {
         room: bench.bot.client.get_room(room(room_id)).unwrap(),
@@ -212,7 +240,18 @@ async fn hand_over(bench: &Bench, n: usize, room_id: &str, sender: &str, body: &
         content: RoomMessageEventContent::text_plain(body),
         body: body.to_owned(),
     };
-    crate::on_message(&bench.kk, &event, &said).await;
+    match read(body) {
+        Some((call, text, more)) => {
+            let command = Command {
+                call,
+                said,
+                text,
+                more,
+            };
+            crate::on_command(&bench.kk, &event, &command).await
+        }
+        None => crate::on_message(&bench.kk, &event, &said).await,
+    };
 }
 
 #[tokio::test]

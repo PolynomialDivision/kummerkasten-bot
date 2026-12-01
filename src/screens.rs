@@ -7,7 +7,10 @@
 
 use crate::time::Days as _;
 use chrono::{DateTime, NaiveDate, Utc};
-use mxbot_common::reaction;
+use mxbot_common::{
+    command::{Commands, Parsed, Spec},
+    reaction,
+};
 
 use crate::{
     catalog::{Catalog, Node},
@@ -1234,12 +1237,33 @@ pub fn help() -> String {
         .to_owned()
 }
 
+/// What a resident's whole message may say in her chat instead of text for the flow: the menu
+/// (`menu`, `!menu`, `!start`) and help (`help`, `hilfe`, with or without `!`), in any case
+/// (`unicode_case`), read as written (`raw_body`).
+pub const CHAT: Commands = Commands::flat(&[
+    Spec::new("menu", "", ""),
+    Spec::new("start", "", "").prefixed(),
+    Spec::new("help", "", "").aliases(&["hilfe"]),
+])
+.raw_body()
+.unicode_case();
+
+/// Whether a message is one of [`CHAT`]'s words alone, and which.
+fn chat_word(body: &str) -> Option<&'static str> {
+    match CHAT.parse_unprefixed_as(body, || true) {
+        Parsed::Run(said) if said.rest.is_empty() => Some(said.spec.name),
+        _ => None,
+    }
+}
+
+/// Whether a message asks for the menu (`!start` too).
+pub fn asks_for_menu(body: &str) -> bool {
+    matches!(chat_word(body), Some("menu" | "start"))
+}
+
 /// Whether a message asks for help (never taken as text for a submission).
 pub fn asks_for_help(body: &str) -> bool {
-    matches!(
-        body.trim().to_lowercase().as_str(),
-        "!help" | "!hilfe" | "help" | "hilfe"
-    )
+    chat_word(body) == Some("help")
 }
 
 // ── Messages that aren't screens ────────────────────────────────────────────

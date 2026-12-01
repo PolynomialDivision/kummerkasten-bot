@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mxbot_common::{
-    dispatch::{Event, InboundBuilder, Kind, Origin, Outcome, OwnEvent, Rooms, Said},
+    dispatch::{Command, Event, InboundBuilder, Kind, Origin, Outcome, OwnEvent, Rooms, Said},
     matrix_sdk::{
         ruma::{events::room::message::MessageType, OwnedEventId, OwnedRoomId},
         Room,
@@ -54,30 +54,6 @@ mod summary;
 mod survey_file;
 mod surveys;
 mod time;
-
-/// Where a message goes.
-#[derive(Debug, PartialEq)]
-enum Route {
-    /// `!kk …` from an admin in their verified direct chat.
-    Admin,
-    /// Anything else: a resident's chat or an authorized room.
-    Normal,
-}
-
-/// `console`: an admin sent it in their verified direct chat ([`Event::console`]; the console's
-/// own commands it answered itself).
-fn route(console: bool, body: &str) -> Route {
-    if console && is_admin_command(body) {
-        Route::Admin
-    } else {
-        Route::Normal
-    }
-}
-
-fn is_admin_command(body: &str) -> bool {
-    let first = body.split_whitespace().next().unwrap_or("");
-    first.eq_ignore_ascii_case("!kk")
-}
 
 /// How long the inbound pipeline's ledger keeps a handled event: as long as the bot's own
 /// register (`processed_events`) did, and like it with nothing but the event's ID and when it
@@ -298,6 +274,14 @@ async fn inbound(bot: &Bot, kk: &dm::Kk) -> Result<InboundBuilder> {
                 }
             }
         })
+        .commands(admin::COMMANDS)
+        .on_command({
+            let kk = kk.clone();
+            move |event: Event, command: Command| {
+                let kk = kk.clone();
+                async move { on_command(&kk, &event, &command).await }
+            }
+        })
         .on_message({
             let kk = kk.clone();
             move |event: Event, said: Said| {
@@ -341,8 +325,8 @@ async fn inbound(bot: &Bot, kk: &dm::Kk) -> Result<InboundBuilder> {
         }))
 }
 
-/// A message: an admin's command or upload from their verified chat, a resident's message in
-/// their chat, `!kummerkasten` in an authorized room.
+/// A message that is no `!kk` command: an admin's upload from their verified chat, a resident's
+/// message in their chat, `!kummerkasten` in an authorized room.
 async fn on_message(kk: &dm::Kk, event: &Event, said: &Said) -> Outcome {
     let room = &event.room;
     // A survey file an admin uploads in their chat with the bot.
@@ -351,46 +335,50 @@ async fn on_message(kk: &dm::Kk, event: &Event, said: &Said) -> Outcome {
         answer_admin(kk, room, &event.event_id, &reply).await;
         return Outcome::Done;
     }
-    let body = match said.msgtype() {
-        MessageType::Text(text) => text.body.trim().to_owned(),
-        _ => String::new(),
-    };
-    match route(event.console, &body) {
-        Route::Admin => {
-            let reply = match admin_checkins::export_request(&body) {
-                Some(key) => send_survey_file(kk, room, &key).await,
-                None => admin::run(kk, &event.sender, &body).await,
-            };
-            answer_admin(kk, room, &event.event_id, &reply).await;
-            Outcome::Done
-        }
-        // What the console let through from an admin's chat that is no admin command counts
-        // only where anyone's would.
-        Route::Normal if event.console && !kk.takes(room).await => Outcome::Done,
-        Route::Normal => {
-            if kk.is_chat(room).await {
-                if is_admin_command(&body) {
-                    // Not an admin (or not their verified chat).
-                    dm::track(kk, room, &event.event_id, true).await;
-                    if let Ok(answer) = send::post(
-                        room,
-                        &markup::notice(
-                            "🔒 `!kk` is for admins, in their verified direct chat with me.",
-                        ),
-                        &SendKey::fresh(),
-                    )
-                    .await
-                    {
-                        dm::track(kk, room, &answer, true).await;
-                    }
-                    return Outcome::Done;
-                }
-                dm::on_message(kk, room, &event.sender, &event.event_id, said).await
-            } else {
-                dm::on_room_message(kk, room, &event.sender, &event.event_id, said).await
-            }
-        }
+    // What the console let through from an admin's chat that is no admin command counts only
+    // where anyone's would.
+    if event.console && !kk.takes(room).await {
+        return Outcome::Done;
     }
+    if kk.is_chat(room).await {
+        dm::on_message(kk, room, &event.sender, &event.event_id, said).await
+    } else {
+        dm::on_room_message(kk, room, &event.sender, &event.event_id, said).await
+    }
+}
+
+/// `!kk …` ([`admin::COMMANDS`], one or more): run when an admin sent it in their verified
+/// direct chat (the console); anyone else is told so in their chat, and in a room it is a
+/// message like any other.
+async fn on_command(kk: &dm::Kk, event: &Event, command: &Command) -> Outcome {
+    let room = &event.room;
+    if event.console {
+        let body = command.said.raw_body().trim();
+        let reply = match admin_checkins::export_request(body) {
+            Some(key) => send_survey_file(kk, room, &key).await,
+            None => {
+                let commands: Vec<&str> = command.all().map(|(_, text)| text).collect();
+                admin::run(kk, &event.sender, &commands).await
+            }
+        };
+        answer_admin(kk, room, &event.event_id, &reply).await;
+        return Outcome::Done;
+    }
+    if kk.is_chat(room).await {
+        // Not an admin (or not their verified chat).
+        dm::track(kk, room, &event.event_id, true).await;
+        if let Ok(answer) = send::post(
+            room,
+            &markup::notice("🔒 `!kk` is for admins, in their verified direct chat with me."),
+            &SendKey::fresh(),
+        )
+        .await
+        {
+            dm::track(kk, room, &answer, true).await;
+        }
+        return Outcome::Done;
+    }
+    dm::on_room_message(kk, room, &event.sender, &event.event_id, &command.said).await
 }
 
 /// Answer an admin's command (or upload) where it came from. In their
@@ -440,15 +428,14 @@ async fn send_survey_file(kk: &dm::Kk, room: &Room, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mxbot_common::command::Parsed;
 
     #[test]
-    fn only_admins_in_their_verified_chat_reach_admin_commands() {
-        // The console said: an admin, in their verified, encrypted chat.
-        assert_eq!(route(true, "!kk rooms add !r:x"), Route::Admin);
-        // Anyone else: a resident in their chat, anyone in a room, is
-        // routed as a normal message (and told `!kk` is for admins).
-        assert_eq!(route(false, "!kk rooms add !r:x"), Route::Normal);
-        assert_eq!(route(true, "!menu"), Route::Normal);
-        assert!(!is_admin_command("!kkk"));
+    fn admin_commands_are_the_lines_that_start_with_kk() {
+        let first = |body| admin::COMMANDS.parse(body);
+        assert!(matches!(first("!kk rooms add !r:x"), Parsed::Run(_)));
+        assert!(matches!(first("!KK bogus"), Parsed::Unknown(_)));
+        assert_eq!(first("!menu"), Parsed::NotOurs);
+        assert_eq!(first("!kkk"), Parsed::NotOurs);
     }
 }

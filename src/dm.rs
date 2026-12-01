@@ -13,6 +13,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mxbot_common::{
+    command::{Commands, Parsed, Spec},
     dispatch::{Member, Outcome, Reaction, Said},
     live::{self, Live, Purpose, Show, View},
     matrix_sdk::{
@@ -785,7 +786,7 @@ pub async fn on_message(
     }
     let body = text.body.trim().to_owned();
     let now = Utc::now();
-    let msgs = if matches!(body.to_lowercase().as_str(), "!menu" | "!start" | "menu") {
+    let msgs = if screens::asks_for_menu(&body) {
         if kk.engine.is_survey() {
             // No menu: where they are in the check-in, again at the bottom.
             let ttl = kk.settings.get().session_ttl();
@@ -1168,6 +1169,9 @@ pub async fn open_chat_at(kk: &Kk, user: &UserId, at: Option<MenuItem>) -> Resul
     }
 }
 
+/// What a whole message in an authorized room may say: `!kummerkasten` (any case), as written.
+const ROOM: Commands = Commands::flat(&[Spec::new("kummerkasten", "", "")]).raw_body();
+
 /// `!kummerkasten` in an authorized room: open their chat, nod with 📬.
 pub async fn on_room_message(
     kk: &Kk,
@@ -1179,7 +1183,7 @@ pub async fn on_room_message(
     let MessageType::Text(text) = said.msgtype() else {
         return Outcome::Done;
     };
-    if !text.body.trim().eq_ignore_ascii_case("!kummerkasten") {
+    if !matches!(ROOM.parse(&text.body), Parsed::Run(asked) if asked.rest.is_empty()) {
         return Outcome::Done;
     }
     match open_chat(kk, sender).await {
