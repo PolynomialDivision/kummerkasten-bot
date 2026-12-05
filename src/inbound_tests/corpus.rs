@@ -14,7 +14,8 @@ use mxbot_common::{
 
 use super::*;
 
-/// A digit, weekday or month: what changes from one day to the next.
+/// A digit, weekday or month, and how far away the plenum is: what changes from one day to the
+/// next. The day before the plenum the menu says "tomorrow" and on its day "today".
 fn steady(text: &str) -> String {
     let mut text: String = text
         .chars()
@@ -60,6 +61,9 @@ fn steady(text: &str) -> String {
         "Dec",
     ] {
         text = text.replace(word, "~");
+    }
+    for when in ["· today", "· tomorrow", "· in # weeks"] {
+        text = text.replace(when, "· in # days");
     }
     text
 }
