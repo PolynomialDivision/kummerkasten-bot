@@ -60,8 +60,8 @@ struct Clock {
 impl Rounds for Clock {
     async fn round(&mut self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         self.alive.tick();
-        // A panic in a tick ends the bot (panic = "abort", Cargo.toml) and
-        // Docker restarts it; a tick that hangs stops the ticks above and the
+        // A panic in a tick ends the supervised scheduler and with it the bot
+        // (main.rs), Docker restarts it; a tick that hangs stops the ticks above and the
         // container turns unhealthy. Either way the clock does not stop
         // unnoticed (notices, reminders, closing, redactions).
         tick(&self.kk).await;
