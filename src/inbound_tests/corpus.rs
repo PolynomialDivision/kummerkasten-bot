@@ -16,7 +16,7 @@ use super::*;
 
 /// A number (one `#` however long), weekday or month, and how far away the plenum is: what
 /// changes from one day to the next. The day before the plenum the menu says "tomorrow" and on
-/// its day "today".
+/// its day "today"; a plenum in the next year has its year after the month.
 fn steady(text: &str) -> String {
     let mut text: String = text
         .chars()
@@ -66,6 +66,8 @@ fn steady(text: &str) -> String {
     ] {
         text = text.replace(word, "~");
     }
+    // "Sunday, 3 January 2027 · 19:00" in December (time.rs, day_label)
+    text = text.replace("~ # ·", "~ ·");
     for when in ["· today", "· tomorrow", "· in # weeks"] {
         text = text.replace(when, "· in # days");
     }
