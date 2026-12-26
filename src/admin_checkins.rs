@@ -816,6 +816,19 @@ async fn add(kk: &Kk, key: &str, kind: &str, rest: &[&str]) -> Result<String> {
     Ok(format!("➕ Question {n} added.{next}"))
 }
 
+/// The `1d` or `12h` of `closes 1d-before`. `None` for anything else: also where the last
+/// character is no ASCII letter (splitting off its last byte panicked) and where the number
+/// is more than a duration holds (`Duration::days` panicked).
+fn before_plenum(spec: &str) -> Option<chrono::Duration> {
+    let unit = spec.chars().next_back()?;
+    let n: i64 = spec[..spec.len() - unit.len_utf8()].parse().ok()?;
+    match unit {
+        'd' => chrono::Duration::try_days(n),
+        'h' => chrono::Duration::try_hours(n),
+        _ => None,
+    }
+}
+
 async fn plan_start(kk: &Kk, actor: &str, key: &str, rest: &[&str]) -> Result<String> {
     let zone = kk.engine.zone;
     let now = Utc::now();
@@ -867,16 +880,9 @@ async fn plan_start(kk: &Kk, actor: &str, key: &str, rest: &[&str]) -> Result<St
             }
             "closes" if rest.get(i + 1).is_some_and(|a| a.ends_with("-before")) => {
                 // `closes 1d-before` / `12h-before`: relative to the plenum.
-                let spec = rest[i + 1].trim_end_matches("-before");
-                let (n, unit) = spec.split_at(spec.len().saturating_sub(1));
-                let n: i64 = n
-                    .parse()
+                let before = before_plenum(rest[i + 1].trim_end_matches("-before"))
                     .context("Like `closes 1d-before` or `closes 12h-before`.")?;
-                opts.deadline = checkins::Deadline::BeforePlenum(match unit {
-                    "d" => chrono::Duration::days(n),
-                    "h" => chrono::Duration::hours(n),
-                    _ => bail!("Like `closes 1d-before` or `closes 12h-before`."),
-                });
+                opts.deadline = checkins::Deadline::BeforePlenum(before);
                 i += 1;
             }
             "opens" => {
@@ -1086,6 +1092,16 @@ async fn runs(kk: &Kk) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_before_the_plenum_is_read_without_a_panic() {
+        assert_eq!(before_plenum("1d"), Some(chrono::Duration::days(1)));
+        assert_eq!(before_plenum("12h"), Some(chrono::Duration::hours(12)));
+        // a typo on a German keyboard, an emoji, nothing at all, a number without end
+        for typo in ["1ä", "1😀", "", "d", "1w", "x1d", "9223372036854775807d"] {
+            assert_eq!(before_plenum(typo), None, "{typo:?}");
+        }
+    }
 
     #[test]
     fn edit_commands_parse() {
